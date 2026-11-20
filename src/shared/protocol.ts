@@ -89,9 +89,14 @@ export function isSignalMessage(value: unknown): value is SignalMessage {
 /** 房间码：去掉了容易看错的 0/1/i/l/o */
 export const ROOM_ID_PATTERN = /^[a-z0-9]{6}$/;
 
-/** 从 /w/<id> 或 ?r=<id> 里取出房间码 */
+/**
+ * 从 /w/<id> 或 ?r=<id> 里取出房间码。
+ *
+ * 注意要允许连字符 —— 固定房间的 id 是人起的（如 `our-room`），
+ * 只匹配 [a-z0-9]+ 会把 `our-room` 截成 `our`，然后报「房间不存在」。
+ */
 export function parseRoomId(pathname: string, search: string): string | null {
-  const fromPath = /^\/w\/([a-z0-9]+)/i.exec(pathname);
+  const fromPath = /^\/w\/([a-z0-9-]{3,32})/i.exec(pathname);
   if (fromPath?.[1]) return fromPath[1].toLowerCase();
   const fromQuery = new URLSearchParams(search).get('r');
   return fromQuery ? fromQuery.toLowerCase() : null;

@@ -704,8 +704,6 @@ async function init(): Promise<void> {
     return;
   }
 
-  if (await checkRoomPassword()) return;
-
   els.enter.addEventListener('click', () => {
     if (els.enter.dataset.action === 'play') {
       void els.video.play().then(hideOverlay).catch(() => {});
@@ -716,11 +714,16 @@ async function init(): Promise<void> {
     startConnection();
   });
 
-  // 加密房间：密码表单走的是另一条进入路径
+  // 加密房间：密码表单走的是另一条进入路径。
+  // 这个监听必须在 checkRoomPassword() 之前绑好 ——
+  // 密码房间会让 checkRoomPassword 返回 true 直接结束 init，
+  // 绑在它后面的话表单就是死的（点了没反应）。
   els.pwForm.addEventListener('submit', (event) => {
     event.preventDefault();
     void submitPassword();
   });
+
+  if (await checkRoomPassword()) return;
 
   els.volumeBtn.addEventListener('click', () => {
     els.volumePanel.classList.toggle('hidden');
