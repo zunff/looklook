@@ -1,10 +1,10 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, extname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 
 import type { IceServerConfig, Role } from '../shared/protocol.js';
@@ -79,11 +79,27 @@ const WS_OPEN = WebSocket.OPEN;
 
 interface Room {
   id: string;
+  name: string;
   hostKey: string;
+  /** null 表示公开房间（旧的一次性房间） */
+  passwordHash: string | null;
+  salt: string;
+  /** 固定房间：落盘、不过期、进入需要密码 */
+  persistent: boolean;
   host: WebSocket | null;
   viewer: WebSocket | null;
   createdAt: number;
   lastActive: number;
+}
+
+/** 落盘的字段，socket 引用不存 */
+interface StoredRoom {
+  id: string;
+  name: string;
+  hostKey: string;
+  passwordHash: string | null;
+  salt: string;
+  createdAt: number;
 }
 
 type LiveSocket = WebSocket & { isAlive?: boolean };
@@ -99,12 +115,126 @@ const secret = (bytes = 24): string => randomBytes(bytes).toString('base64url');
 
 const rooms = new Map<string, Room>();
 
+// ---------------------------------------------------------------- 持久化
+
+const DATA_DIR = process.env.DATA_DIR ?? fileURLToPath(new URL('../../data/', import.meta.url));
+const ROOMS_FILE = join(DATA_DIR, 'rooms.json');
+
+function loadPersistentRooms(): void {
+  try {
+    mkdirSync(DATA_DIR, { recursive: true });
+    const raw = readFileSync(ROOMS_FILE, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+
+    for (const item of parsed as StoredRoom[]) {
+      if (!item?.id || !item?.hostKey) continue;
+      rooms.set(item.id, {
+        id: item.id,
+        name: item.name ?? item.id,
+        hostKey: item.hostKey,
+        passwordHash: item.passwordHash ?? null,
+        salt: item.salt ?? '',
+        persistent: true,
+        host: null,
+        viewer: null,
+        createdAt: item.createdAt ?? Date.now(),
+        lastActive: Date.now(),
+      });
+    }
+    console.log(`[rooms] 载入 ${parsed.length} 个固定房间`);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.warn('[rooms] 读取固定房间失败:', (err as Error).message);
+    }
+  }
+}
+
+let saveTimer: NodeJS.Timeout | null = null;
+
+function savePersistentRooms(): void {
+  if (saveTimer) return;
+  // 合并短时间内的多次写入，避免频繁落盘
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    const stored: StoredRoom[] = [];
+    for (const room of rooms.values()) {
+      if (!room.persistent) continue;
+      stored.push({
+        id: room.id,
+        name: room.name,
+        hostKey: room.hostKey,
+        passwordHash: room.passwordHash,
+        salt: room.salt,
+        createdAt: room.createdAt,
+      });
+    }
+    try {
+      mkdirSync(DATA_DIR, { recursive: true });
+      writeFileSync(ROOMS_FILE, JSON.stringify(stored, null, 2), 'utf8');
+    } catch (err) {
+      console.error('[rooms] 写入固定房间失败:', (err as Error).message);
+    }
+  }, 200);
+  saveTimer.unref?.();
+}
+
+// ---------------------------------------------------------------- 密码
+
+function hashPassword(password: string, salt: string): string {
+  return scryptSync(password, salt, 32).toString('hex');
+}
+
+function verifyPassword(room: Room, password: string): boolean {
+  if (!room.passwordHash) return true;
+  try {
+    const candidate = Buffer.from(hashPassword(password, room.salt), 'hex');
+    const expected = Buffer.from(room.passwordHash, 'hex');
+    if (candidate.length !== expected.length) return false;
+    return timingSafeEqual(candidate, expected);
+  } catch {
+    return false;
+  }
+}
+
+/** 解锁成功后发的临时凭证，观众拿它连 WebSocket */
+interface UnlockToken {
+  roomId: string;
+  expires: number;
+}
+
+const UNLOCK_TTL_MS = 24 * 60 * 60 * 1000;
+const unlockTokens = new Map<string, UnlockToken>();
+
+function issueToken(roomId: string): string {
+  const token = secret(18);
+  unlockTokens.set(token, { roomId, expires: Date.now() + UNLOCK_TTL_MS });
+  return token;
+}
+
+function checkToken(token: string | null, roomId: string): boolean {
+  if (!token) return false;
+  const entry = unlockTokens.get(token);
+  if (!entry) return false;
+  if (entry.expires < Date.now()) {
+    unlockTokens.delete(token);
+    return false;
+  }
+  return entry.roomId === roomId;
+}
+
+// ---------------------------------------------------------------- 建房
+
 function createRoom(): Room {
   let id = newRoomId();
   while (rooms.has(id)) id = newRoomId();
   const room: Room = {
     id,
+    name: id,
     hostKey: secret(),
+    passwordHash: null,
+    salt: '',
+    persistent: false,
     host: null,
     viewer: null,
     createdAt: Date.now(),
@@ -114,9 +244,32 @@ function createRoom(): Room {
   return room;
 }
 
+const ROOM_ID_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
+
+function createPersistentRoom(id: string, name: string, password: string): Room {
+  const salt = secret(16);
+  const room: Room = {
+    id,
+    name: name || id,
+    hostKey: secret(),
+    passwordHash: hashPassword(password, salt),
+    salt,
+    persistent: true,
+    host: null,
+    viewer: null,
+    createdAt: Date.now(),
+    lastActive: Date.now(),
+  };
+  rooms.set(id, room);
+  savePersistentRooms();
+  return room;
+}
+
 setInterval(() => {
   const now = Date.now();
   for (const [id, room] of rooms) {
+    // 固定房间永不回收
+    if (room.persistent) continue;
     const idle = now - room.lastActive;
     const empty = !room.host && !room.viewer;
     if (idle > ROOM_TTL_MS || (empty && idle > EMPTY_ROOM_TTL_MS)) rooms.delete(id);
@@ -152,6 +305,31 @@ async function sendFile(res: ServerResponse, filePath: string): Promise<void> {
   }
 }
 
+/** 读一个小 JSON 请求体，带上限，避免被灌爆内存 */
+function readJson(req: IncomingMessage, limit = 8 * 1024): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -180,6 +358,83 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     pathname = decodeURIComponent(url.pathname);
   } catch {
     sendJson(res, 400, { error: 'bad path' });
+    return;
+  }
+
+  if (pathname === '/api/room/persistent' && req.method === 'POST') {
+    let body: { id?: string; name?: string; password?: string };
+    try {
+      body = (await readJson(req)) as typeof body;
+    } catch {
+      sendJson(res, 400, { error: '请求体不是合法 JSON' });
+      return;
+    }
+
+    const id = String(body.id ?? '').trim().toLowerCase();
+    const password = String(body.password ?? '');
+    const name = String(body.name ?? '').trim().slice(0, 40);
+
+    if (!ROOM_ID_RE.test(id)) {
+      sendJson(res, 400, { error: '房间名只能用 3–32 位小写字母、数字和短横线' });
+      return;
+    }
+    if (password.length < 4) {
+      sendJson(res, 400, { error: '密码至少 4 位' });
+      return;
+    }
+
+    const existing = rooms.get(id);
+    if (existing?.persistent) {
+      sendJson(res, 409, { error: '这个房间名已经被占用了' });
+      return;
+    }
+    if (existing) {
+      sendJson(res, 409, { error: '这个房间名正好被一个临时房间占用，换一个' });
+      return;
+    }
+
+    const room = createPersistentRoom(id, name, password);
+    console.log(`[room] persistent ${room.id} created`);
+    sendJson(res, 200, { roomId: room.id, hostKey: room.hostKey, name: room.name });
+    return;
+  }
+
+  const unlockMatch = /^\/api\/room\/([a-z0-9-]{3,32})\/unlock$/.exec(pathname);
+  if (unlockMatch && req.method === 'POST') {
+    const room = rooms.get(unlockMatch[1] ?? '');
+    if (!room) {
+      sendJson(res, 404, { error: '房间不存在' });
+      return;
+    }
+    let body: { password?: string };
+    try {
+      body = (await readJson(req)) as typeof body;
+    } catch {
+      sendJson(res, 400, { error: '请求体不是合法 JSON' });
+      return;
+    }
+    if (!verifyPassword(room, String(body.password ?? ''))) {
+      sendJson(res, 401, { error: '密码不对' });
+      return;
+    }
+    sendJson(res, 200, { token: issueToken(room.id), name: room.name });
+    return;
+  }
+
+  const infoMatch = /^\/api\/room\/([a-z0-9-]{3,32})$/.exec(pathname);
+  if (infoMatch && req.method === 'GET') {
+    const room = rooms.get(infoMatch[1] ?? '');
+    if (!room) {
+      sendJson(res, 404, { exists: false });
+      return;
+    }
+    sendJson(res, 200, {
+      exists: true,
+      roomId: room.id,
+      name: room.name,
+      persistent: room.persistent,
+      needsPassword: !!room.passwordHash,
+    });
     return;
   }
 
@@ -247,6 +502,14 @@ wss.on('connection', (ws: LiveSocket, req: IncomingMessage) => {
   if (role === 'host' && key !== room.hostKey) {
     ws.close(4003, 'bad host key');
     return;
+  }
+  // 固定房间：观众必须先用密码换到 token 才能进
+  if (role === 'viewer' && room.passwordHash) {
+    const token = url.searchParams.get('token');
+    if (!checkToken(token, room.id)) {
+      ws.close(4005, 'need unlock');
+      return;
+    }
   }
 
   // 同一角色重复连接时踢掉旧的，避免幽灵会话
@@ -329,6 +592,8 @@ setInterval(() => {
 }, HEARTBEAT_MS).unref();
 
 // ---------------------------------------------------------------- 启动
+
+loadPersistentRooms();
 
 server.listen(PORT, HOST, () => {
   const hasTurn = ICE_SERVERS.some((s) => String(s.urls).includes('turn:'));

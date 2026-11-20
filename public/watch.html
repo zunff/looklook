@@ -10,7 +10,9 @@
 </head>
 <body class="watching">
   <div class="player-shell">
-    <video id="remote-video" autoplay playsinline controls></video>
+    <!-- 不要用原生 controls：手机上点全屏会交给系统播放器，
+         我们的弹幕和按钮全部消失。控制条自己做。 -->
+    <video id="remote-video" autoplay playsinline disablepictureinpicture></video>
     <audio id="remote-voice" autoplay></audio>
     <div class="danmaku-layer" id="danmaku-layer"></div>
 
@@ -36,10 +38,17 @@
     <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
     <button class="btn icon" id="mic-btn" title="开麦">🎤</button>
     <button class="btn icon hidden" id="pip-toggle" title="显示对方摄像头">👁</button>
+    <button class="btn icon" id="volume-btn" title="对方音量">🔊</button>
     <button class="btn icon" id="chat-toggle" title="聊天">💬</button>
     <button class="btn icon" id="camera-btn" title="摄像头">📷</button>
-    <button class="btn icon" id="landscape" title="横屏播放">↻</button>
-    <button class="btn icon" id="fullscreen" title="全屏">⛶</button>
+  </div>
+
+  <div class="play-bar" id="play-bar">
+    <button class="pb-btn" id="pb-play" title="播放/暂停">⏸</button>
+    <label class="pb-toggle"><input type="checkbox" id="pb-danmaku" checked /><span>弹幕</span></label>
+    <span class="pb-status" id="pb-status"></span>
+    <button class="pb-btn" id="pb-landscape" title="横屏">↻</button>
+    <button class="pb-btn" id="pb-fullscreen" title="全屏">⛶</button>
   </div>
 
   <section class="chat-panel hidden" id="chat-panel">
@@ -65,10 +74,26 @@
   <div class="overlay" id="overlay">
     <h2 id="overlay-title">准备进入</h2>
     <p id="overlay-text">房间码 <span class="mono" id="room-code">—</span></p>
+    <form class="pw-form hidden" id="pw-form">
+      <input type="password" id="pw-input" placeholder="房间密码" autocomplete="current-password" />
+      <label class="remember-row">
+        <input type="checkbox" id="pw-remember" checked />
+        <span>记住，下次自动进入</span>
+      </label>
+      <p class="pw-error hidden" id="pw-error"></p>
+      <button class="btn primary big" type="submit">进入房间</button>
+    </form>
+
     <button class="btn primary big" id="enter">进入观看</button>
     <p class="small-muted" id="overlay-hint">
       浏览器要求先有一次点击才允许带声音播放，所以多了这一步。
     </p>
+  </div>
+
+  <div class="volume-panel hidden" id="volume-panel">
+    <span class="volume-label">对方音量</span>
+    <input type="range" id="volume-slider" min="0" max="1" step="0.05" value="1" />
+    <span class="volume-value" id="volume-value">100%</span>
   </div>
 
   <script type="module" src="/client/watch.js"></script>

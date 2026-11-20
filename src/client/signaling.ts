@@ -13,12 +13,15 @@ const FATAL_CODES: Record<number, string> = {
   4002: '已在另一个页面打开',
   4003: '房间凭证失效',
   4004: '房间不存在或已过期',
+  4005: '需要房间密码',
 };
 
 export interface SignalingOptions {
   roomId: string;
   role: Role;
   hostKey?: string;
+  /** 固定房间的解锁凭证（观众用） */
+  token?: string;
   onMessage: (msg: AnyMessage) => void;
   onOpen?: () => void;
   onClose?: (code: number) => void;
@@ -48,6 +51,7 @@ export class Signaling {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const params = new URLSearchParams({ room: this.opts.roomId, role: this.opts.role });
     if (this.opts.hostKey) params.set('key', this.opts.hostKey);
+    if (this.opts.token) params.set('token', this.opts.token);
 
     this.opts.onStatus?.('信令连接中', 'warn');
 

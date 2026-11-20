@@ -6,6 +6,91 @@
  */
 
 const MARGIN = 8;
+const MIN_PIP = 96;
+const MAX_PIP = 560;
+
+export interface ResizeOptions {
+  storageKey?: string;
+  min?: number;
+  max?: number;
+}
+
+/**
+ * 给元素右下角挂一个缩放手柄。
+ *
+ * 元素本身用 aspect-ratio 撑高度，所以这里只改 width 就够了。
+ * CSS 里 .pip-slot 有 max-width，放大时要显式解除，否则拖不动。
+ */
+export function makeResizable(el: HTMLElement, options: ResizeOptions = {}): void {
+  const min = options.min ?? MIN_PIP;
+  const max = options.max ?? MAX_PIP;
+
+  const handle = document.createElement('div');
+  handle.className = 'pip-resize';
+  handle.setAttribute('aria-hidden', 'true');
+  el.appendChild(handle);
+
+  const clamp = (value: number): number =>
+    Math.min(Math.max(value, min), Math.min(max, window.innerWidth - 24));
+
+  // 恢复上次的大小
+  if (options.storageKey) {
+    const saved = Number.parseFloat(localStorage.getItem(options.storageKey) ?? '');
+    if (Number.isFinite(saved) && saved > 0) {
+      el.style.width = `${clamp(saved)}px`;
+      el.style.maxWidth = 'none';
+    }
+  }
+
+  let resizing = false;
+  let pointerId = -1;
+  let startX = 0;
+  let startWidth = 0;
+
+  handle.addEventListener('pointerdown', (event: PointerEvent) => {
+    // 不要冒泡给拖动逻辑，否则一按就跟着跑
+    event.stopPropagation();
+    event.preventDefault();
+
+    resizing = true;
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startWidth = el.offsetWidth;
+    handle.setPointerCapture(event.pointerId);
+    el.classList.add('is-resizing');
+  });
+
+  handle.addEventListener('pointermove', (event: PointerEvent) => {
+    if (!resizing || event.pointerId !== pointerId) return;
+    const next = clamp(startWidth + (event.clientX - startX));
+    el.style.width = `${next}px`;
+    el.style.maxWidth = 'none';
+  });
+
+  const finish = (event: PointerEvent): void => {
+    if (!resizing || event.pointerId !== pointerId) return;
+    resizing = false;
+    pointerId = -1;
+    el.classList.remove('is-resizing');
+    try {
+      handle.releasePointerCapture(event.pointerId);
+    } catch {
+      /* 已经释放 */
+    }
+    if (options.storageKey) {
+      localStorage.setItem(options.storageKey, String(Math.round(el.offsetWidth)));
+    }
+  };
+
+  handle.addEventListener('pointerup', finish);
+  handle.addEventListener('pointercancel', finish);
+
+  // 旋转屏幕后可能超出视口，收回来
+  window.addEventListener('resize', () => {
+    if (!el.style.width) return;
+    el.style.width = `${clamp(el.offsetWidth)}px`;
+  });
+}
 
 export interface DraggableOptions {
   /** 拖动结束后回调（用于持久化或调整别的元素） */

@@ -3,7 +3,8 @@
 import { AudioLevel } from './audio-level.js';
 import { Camera } from './camera.js';
 import { Chat, Danmaku } from './chat.js';
-import { makeDraggable } from './draggable.js';
+import { isDocPipSupported, openDocPip } from './docpip.js';
+import { makeDraggable, makeResizable } from './draggable.js';
 import { Mic } from './mic.js';
 import { PeerLink } from './rtc.js';
 import type { PeerStats } from './rtc.js';
@@ -44,9 +45,23 @@ const els = {
   pipFloat: must<HTMLButtonElement>('#pip-float'),
   pipRemoteClose: must<HTMLButtonElement>('#pip-remote-close'),
   pipToggle: must<HTMLButtonElement>('#pip-toggle'),
-  landscape: must<HTMLButtonElement>('#landscape'),
-  fullscreen: must<HTMLButtonElement>('#fullscreen'),
+  pbPlay: must<HTMLButtonElement>('#pb-play'),
+  pbDanmaku: must<HTMLInputElement>('#pb-danmaku'),
+  pbStatus: must('#pb-status'),
+  pbLandscape: must<HTMLButtonElement>('#pb-landscape'),
+  pbFullscreen: must<HTMLButtonElement>('#pb-fullscreen'),
+  pwForm: must<HTMLFormElement>('#pw-form'),
+  pwInput: must<HTMLInputElement>('#pw-input'),
+  pwRemember: must<HTMLInputElement>('#pw-remember'),
+  pwError: must('#pw-error'),
+  volumeBtn: must<HTMLButtonElement>('#volume-btn'),
+  volumePanel: must('#volume-panel'),
+  volumeSlider: must<HTMLInputElement>('#volume-slider'),
+  volumeValue: must('#volume-value'),
 };
+
+const PASS_KEY = 'looklook.pass.';
+const VOLUME_KEY = 'looklook.volume';
 
 const roomId = parseRoomId(location.pathname, location.search);
 
@@ -59,6 +74,7 @@ const state = {
   mic: new Mic(),
   camera: new Camera(),
   remoteVoiceLevel: null as AudioLevel | null,
+  token: null as string | null,
   started: false,
   hostOnline: false,
   levelLoop: 0,
@@ -368,20 +384,22 @@ function showRemotePip(): void {
   els.pipToggle.classList.add('hidden');
 }
 
+let docPipClose: (() => void) | null = null;
+
 async function popOutRemote(): Promise<void> {
-  if (!document.pictureInPictureEnabled) {
-    toast('这个浏览器不支持原生浮窗');
+  if (docPipClose) {
+    docPipClose();
     return;
   }
-  try {
-    if (document.pictureInPictureElement) {
-      await document.exitPictureInPicture();
-      return;
-    }
-    await els.pipRemote.requestPictureInPicture();
-  } catch (err) {
-    toast(`浮窗失败：${(err as Error).message}`);
+  const opened = await openDocPip(els.pipRemote, { title: '对方摄像头' });
+  if (!opened) {
+    toast('这个浏览器不支持独立窗口，请用桌面版 Chrome');
+    return;
   }
+  docPipClose = () => {
+    opened.close();
+    docPipClose = null;
+  };
 }
 
 function startLevelLoop(): void {
@@ -398,6 +416,7 @@ function startLevelLoop(): void {
 
 function setStat(text: string, kind: '' | 'ok' | 'warn' | 'bad' = ''): void {
   setPill(els.statPill, text, kind);
+  els.pbStatus.textContent = text;
 }
 
 function renderStats(stats: PeerStats): void {
@@ -422,6 +441,7 @@ function connect(): void {
   state.signaling = new Signaling({
     roomId,
     role: 'viewer',
+    token: state.token ?? undefined,
     onStatus: (text, kind) => setStat(text, kind),
     onMessage: handleMessage,
     onClose: (code) => {
@@ -579,6 +599,100 @@ async function loadIceServers(): Promise<void> {
   }
 }
 
+function startConnection(): void {
+  state.started = true;
+  showOverlay('正在连接', '等待房主的画面', { showCode: false });
+  connect();
+}
+
+// ---------------------------------------------------------------- 房间密码
+
+async function unlockWith(password: string): Promise<string | null> {
+  try {
+    const res = await fetch(`/api/room/${roomId}/unlock`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { token?: string };
+    return data.token ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 返回 true 表示密码流程已经接管了页面，不要继续走默认的「点击进入」 */
+async function checkRoomPassword(): Promise<boolean> {
+  if (!roomId) return false;
+
+  let info: { needsPassword?: boolean; name?: string } | null = null;
+  try {
+    const res = await fetch(`/api/room/${roomId}`);
+    if (res.status === 404) {
+      showOverlay('房间不存在或已过期', '请向房主要一个新链接', { showCode: false });
+      return true;
+    }
+    info = (await res.json()) as { needsPassword?: boolean; name?: string };
+  } catch {
+    return false; // 网络抖动就按无密码走，连上了再说
+  }
+
+  if (!info?.needsPassword) return false;
+
+  // 记住过密码就直接进，不再打扰
+  const saved = localStorage.getItem(PASS_KEY + roomId);
+  if (saved) {
+    const token = await unlockWith(saved);
+    if (token) {
+      state.token = token;
+      startConnection();
+      return true;
+    }
+    localStorage.removeItem(PASS_KEY + roomId);
+  }
+
+  els.enter.classList.add('hidden');
+  els.pwForm.classList.remove('hidden');
+  els.overlayTitle.textContent = info?.name ? `进入「${info.name}」` : '这是一个加密房间';
+  els.overlayText.textContent = '输入密码才能进入';
+  els.overlayHint.style.display = 'none';
+  els.overlay.classList.remove('hidden');
+  els.pwInput.focus();
+  return true;
+}
+
+async function submitPassword(): Promise<void> {
+  const password = els.pwInput.value;
+  if (!password) return;
+
+  els.pwError.classList.add('hidden');
+  const token = await unlockWith(password);
+
+  if (!token) {
+    els.pwError.textContent = '密码不对，再试一次';
+    els.pwError.classList.remove('hidden');
+    els.pwInput.select();
+    return;
+  }
+
+  if (els.pwRemember.checked) localStorage.setItem(PASS_KEY + roomId, password);
+  state.token = token;
+  els.pwForm.classList.add('hidden');
+  startConnection();
+}
+
+// ---------------------------------------------------------------- 音量
+
+function applyVolume(value: number): void {
+  const clamped = Math.min(1, Math.max(0, value));
+  els.voice.volume = clamped;
+  els.video.volume = clamped;
+  els.volumeSlider.value = String(clamped);
+  els.volumeValue.textContent = `${Math.round(clamped * 100)}%`;
+  localStorage.setItem(VOLUME_KEY, String(clamped));
+}
+
 async function init(): Promise<void> {
   els.roomCode.textContent = roomId ?? '—';
   renderMicButton();
@@ -590,17 +704,31 @@ async function init(): Promise<void> {
     return;
   }
 
+  if (await checkRoomPassword()) return;
+
   els.enter.addEventListener('click', () => {
     if (els.enter.dataset.action === 'play') {
       void els.video.play().then(hideOverlay).catch(() => {});
       return;
     }
     if (state.started) return;
-    state.started = true;
     els.enter.disabled = true;
-    showOverlay('正在连接', '等待房主的画面', { showCode: false });
-    connect();
+    startConnection();
   });
+
+  // 加密房间：密码表单走的是另一条进入路径
+  els.pwForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void submitPassword();
+  });
+
+  els.volumeBtn.addEventListener('click', () => {
+    els.volumePanel.classList.toggle('hidden');
+  });
+  els.volumeSlider.addEventListener('input', () => {
+    applyVolume(Number(els.volumeSlider.value));
+  });
+  applyVolume(Number(localStorage.getItem(VOLUME_KEY) ?? '1'));
 
   els.chatToggle.addEventListener('click', () => {
     const nowHidden = els.chatPanel.classList.toggle('hidden');
@@ -611,20 +739,49 @@ async function init(): Promise<void> {
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
 
-  // 对方摄像头的悬浮窗：可拖动、可隐藏、可弹到系统浮窗
+  // 对方摄像头的悬浮窗：可拖动、可缩放、可隐藏、可弹到系统浮窗
   const remoteSlot = slotOf(els.pipRemote);
-  if (remoteSlot) makeDraggable(remoteSlot);
+  if (remoteSlot) {
+    makeDraggable(remoteSlot);
+    makeResizable(remoteSlot, { storageKey: 'looklook.pipSize.remote' });
+  }
+  const localSlot = slotOf(els.pipLocal);
+  if (localSlot) makeResizable(localSlot, { storageKey: 'looklook.pipSize.local' });
   els.pipRemoteClose.addEventListener('click', hideRemotePip);
   els.pipToggle.addEventListener('click', showRemotePip);
   els.pipFloat.addEventListener('click', () => void popOutRemote());
-  if (!document.pictureInPictureEnabled) els.pipFloat.classList.add('hidden');
+  if (!isDocPipSupported()) els.pipFloat.classList.add('hidden');
 
   document.addEventListener('fullscreenchange', () => {
     // 全屏时只保留对方的摄像头，自己的小窗收掉（CSS 里控制）
     document.body.classList.toggle('is-fullscreen', !!document.fullscreenElement);
   });
-  els.landscape.addEventListener('click', () => void enterLandscape());
-  els.fullscreen.addEventListener('click', () => void toggleFullscreen());
+  // ---- 自制控制条 ----
+  els.pbPlay.addEventListener('click', () => {
+    if (els.video.paused) void els.video.play().catch(() => {});
+    else els.video.pause();
+  });
+  els.video.addEventListener('play', () => {
+    els.pbPlay.textContent = '⏸';
+  });
+  els.video.addEventListener('pause', () => {
+    els.pbPlay.textContent = '▶';
+  });
+
+  // 两个弹幕开关互相同步
+  const syncDanmaku = (on: boolean): void => {
+    els.danmakuToggle.checked = on;
+    els.pbDanmaku.checked = on;
+    danmaku?.setEnabled(on);
+  };
+  els.pbDanmaku.addEventListener('change', () => syncDanmaku(els.pbDanmaku.checked));
+  els.danmakuToggle.addEventListener('change', () => syncDanmaku(els.danmakuToggle.checked));
+
+  els.pbLandscape.addEventListener('click', () => void enterLandscape());
+  els.pbFullscreen.addEventListener('click', () => void toggleFullscreen());
+
+  // 点画面隐藏/显示所有浮层 —— 手机上地方小，得能一键让路
+  els.video.addEventListener('click', () => document.body.classList.toggle('bars-hidden'));
   els.video.addEventListener('dblclick', () => void toggleFullscreen());
   els.video.addEventListener('playing', hideOverlay);
 

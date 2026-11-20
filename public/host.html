@@ -39,6 +39,31 @@
     </div>
 
     <div class="card">
+      <h2>固定房间（可选）</h2>
+      <p class="hint">
+        建一个每天都进的房间：链接固定不变、进入需要密码、聊天记录一直留着。
+        建好之后直接用下面那条链接，不用每次重新创建。
+      </p>
+      <div class="pr-grid">
+        <label class="pr-field">
+          <span>房间名（会出现在链接里）</span>
+          <input type="text" id="pr-id" placeholder="our-room" maxlength="32" autocapitalize="off" spellcheck="false" />
+        </label>
+        <label class="pr-field">
+          <span>显示名称（可选）</span>
+          <input type="text" id="pr-name" placeholder="我们的小客厅" maxlength="40" />
+        </label>
+        <label class="pr-field">
+          <span>密码（至少 4 位）</span>
+          <input type="password" id="pr-password" placeholder="••••••" autocomplete="new-password" />
+        </label>
+      </div>
+      <div class="row">
+        <button class="btn primary" id="pr-create">创建固定房间</button>
+      </div>
+    </div>
+
+    <div class="card">
       <h2>2 · 共享画面</h2>
       <div class="row">
         <button class="btn primary big" id="start-capture" disabled>选择标签页并开始</button>
@@ -68,6 +93,11 @@
         <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
         <button class="btn" id="camera-btn">📷 开摄像头</button>
         <button class="btn hidden" id="pip-toggle" title="显示对方摄像头">👁 显示对方</button>
+      </div>
+      <div class="row volume-row">
+        <span class="audio-label">对方语音</span>
+        <input type="range" id="volume-slider" min="0" max="1" step="0.05" value="1" />
+        <span class="volume-value" id="volume-value">100%</span>
       </div>
       <p class="hint">
         双方都可以单独开关自己的麦克风和摄像头。建议戴耳机 —— 外放时浏览器会把播放中的声音

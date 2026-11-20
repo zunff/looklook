@@ -3,7 +3,8 @@
 import { AudioLevel } from './audio-level.js';
 import { Camera } from './camera.js';
 import { Chat, Danmaku } from './chat.js';
-import { makeDraggable } from './draggable.js';
+import { isDocPipSupported, openDocPip } from './docpip.js';
+import { makeDraggable, makeResizable } from './draggable.js';
 import { describeSilence, detectCaptureCapability, diagnoseCapture } from './capture-audio.js';
 import type { CaptureProblem } from './capture-audio.js';
 import { Mic } from './mic.js';
@@ -46,6 +47,12 @@ const els = {
   pipFloat: must<HTMLButtonElement>('#pip-float'),
   pipRemoteClose: must<HTMLButtonElement>('#pip-remote-close'),
   pipToggle: must<HTMLButtonElement>('#pip-toggle'),
+  volumeSlider: must<HTMLInputElement>('#volume-slider'),
+  volumeValue: must('#volume-value'),
+  prId: must<HTMLInputElement>('#pr-id'),
+  prName: must<HTMLInputElement>('#pr-name'),
+  prPassword: must<HTMLInputElement>('#pr-password'),
+  prCreate: must<HTMLButtonElement>('#pr-create'),
   statState: must('#stat-state'),
   statBitrate: must('#stat-bitrate'),
   statRes: must('#stat-res'),
@@ -116,6 +123,46 @@ function setupChat(): void {
 }
 
 // ---------------------------------------------------------------- 房间
+
+async function createPersistentRoom(): Promise<void> {
+  const id = els.prId.value.trim().toLowerCase();
+  const name = els.prName.value.trim();
+  const password = els.prPassword.value;
+
+  if (!id) {
+    toast('先给房间起个名字（会出现在链接里）', 5000);
+    els.prId.focus();
+    return;
+  }
+  if (password.length < 4) {
+    toast('密码至少 4 位', 5000);
+    els.prPassword.focus();
+    return;
+  }
+
+  els.prCreate.disabled = true;
+  try {
+    const res = await fetch('/api/room/persistent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id, name, password }),
+    });
+    const data = (await res.json()) as { roomId?: string; hostKey?: string; name?: string; error?: string };
+    if (!res.ok || !data.roomId || !data.hostKey) {
+      throw new Error(data.error ?? `HTTP ${res.status}`);
+    }
+
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ roomId: data.roomId, hostKey: data.hostKey }));
+    applyRoom({ roomId: data.roomId, hostKey: data.hostKey });
+    connectSignaling();
+    els.prPassword.value = '';
+    toast(`固定房间「${data.name ?? data.roomId}」已创建，链接固定不变`, 7000);
+  } catch (err) {
+    toast(`创建失败：${(err as Error).message}`, 7000);
+  } finally {
+    els.prCreate.disabled = false;
+  }
+}
 
 async function createRoom(): Promise<void> {
   els.createRoom.disabled = true;
@@ -308,8 +355,20 @@ function newLink(channel: Channel): PeerLink {
   });
 }
 
+const VOLUME_KEY = 'looklook.volume';
+let hostVolume = Number(localStorage.getItem(VOLUME_KEY) ?? '1');
+
+function applyVolume(value: number): void {
+  hostVolume = Math.min(1, Math.max(0, value));
+  els.remoteVoice.volume = hostVolume;
+  els.volumeSlider.value = String(hostVolume);
+  els.volumeValue.textContent = `${Math.round(hostVolume * 100)}%`;
+  localStorage.setItem(VOLUME_KEY, String(hostVolume));
+}
+
 function attachRemoteVoice(stream: MediaStream): void {
   els.remoteVoice.srcObject = stream;
+  els.remoteVoice.volume = hostVolume;
   void els.remoteVoice.play().catch(() => {
     /* 没有手势授权时会被拦；页面已经点过按钮，正常不会发生 */
   });
@@ -516,21 +575,23 @@ function showRemotePip(): void {
  * 这是房主端「跨标签页」的正解：DOM 里的浮层会跟着标签页一起被切走，
  * 而原生 PiP 是一个独立的置顶窗口，切到芒果TV 那个标签页也照样看得见对方。
  */
+let docPipClose: (() => void) | null = null;
+
 async function popOutRemote(): Promise<void> {
-  if (!document.pictureInPictureEnabled) {
-    toast('这个浏览器不支持原生浮窗，请用桌面版 Chrome');
+  if (docPipClose) {
+    docPipClose();
     return;
   }
-  try {
-    if (document.pictureInPictureElement) {
-      await document.exitPictureInPicture();
-      return;
-    }
-    await els.pipRemote.requestPictureInPicture();
-    toast('已弹出浮窗，切到别的标签页也不会消失', 4000);
-  } catch (err) {
-    toast(`浮窗失败：${(err as Error).message}`);
+  const opened = await openDocPip(els.pipRemote, { title: '对方摄像头' });
+  if (!opened) {
+    toast('这个浏览器不支持独立窗口，请用桌面版 Chrome');
+    return;
   }
+  toast('已弹到独立窗口，切到别的标签页也不会消失', 4000);
+  docPipClose = () => {
+    opened.close();
+    docPipClose = null;
+  };
 }
 
 /** 采集刚建立时就能判断的硬问题（选错了共享对象 / 没勾音频框） */
@@ -761,13 +822,22 @@ async function init(): Promise<void> {
   els.stopCapture.addEventListener('click', () => stopCapture());
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
+  els.volumeSlider.addEventListener('input', () => applyVolume(Number(els.volumeSlider.value)));
+  applyVolume(hostVolume);
+  els.prCreate.addEventListener('click', () => void createPersistentRoom());
 
   const remoteSlot = slotOf(els.pipRemote);
-  if (remoteSlot) makeDraggable(remoteSlot);
+  if (remoteSlot) {
+    makeDraggable(remoteSlot);
+    makeResizable(remoteSlot, { storageKey: 'looklook.pipSize.remote' });
+  }
+  const localSlot = slotOf(els.pipLocal);
+  if (localSlot) makeResizable(localSlot, { storageKey: 'looklook.pipSize.local' });
+
   els.pipRemoteClose.addEventListener('click', hideRemotePip);
   els.pipToggle.addEventListener('click', showRemotePip);
   els.pipFloat.addEventListener('click', () => void popOutRemote());
-  if (!document.pictureInPictureEnabled) els.pipFloat.classList.add('hidden');
+  if (!isDocPipSupported()) els.pipFloat.classList.add('hidden');
 
   document.addEventListener('fullscreenchange', () => {
     document.body.classList.toggle('is-fullscreen', !!document.fullscreenElement);
@@ -814,6 +884,7 @@ async function init(): Promise<void> {
         .length ?? 0,
     micOpen: state.mic.isOpen,
     micMuted: state.mic.muted,
+    micTrackEnabled: state.mic.audioTrack?.enabled ?? null,
     remoteVoicePaused: els.remoteVoice.paused,
     remoteVoiceLevel: state.remoteVoiceLevel?.sample() ?? 0,
     camera: state.cameraLink?.pc.connectionState ?? null,
