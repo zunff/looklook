@@ -2,6 +2,7 @@
 
 import { AudioLevel } from './audio-level.js';
 import { Camera } from './camera.js';
+import { makeDraggable } from './draggable.js';
 import { Mic } from './mic.js';
 import { PeerLink } from './rtc.js';
 import type { PeerStats } from './rtc.js';
@@ -28,6 +29,9 @@ const els = {
   pipLocal: must<HTMLVideoElement>('#pip-local'),
   pipRemote: must<HTMLVideoElement>('#pip-remote'),
   pipLayer: must('#pip-layer'),
+  pipFloat: must<HTMLButtonElement>('#pip-float'),
+  pipRemoteClose: must<HTMLButtonElement>('#pip-remote-close'),
+  pipToggle: must<HTMLButtonElement>('#pip-toggle'),
   landscape: must<HTMLButtonElement>('#landscape'),
   fullscreen: must<HTMLButtonElement>('#fullscreen'),
 };
@@ -303,8 +307,41 @@ function renderCameraButton(): void {
 function attachRemoteCamera(stream: MediaStream): void {
   els.pipRemote.srcObject = stream;
   slotOf(els.pipRemote)?.classList.remove('hidden');
+  els.pipToggle.classList.add('hidden');
   syncPipLayer();
   void els.pipRemote.play().catch(() => {});
+}
+
+// ---------------------------------------------------------------- 画中画控制
+
+function hideRemotePip(): void {
+  slotOf(els.pipRemote)?.classList.add('hidden');
+  syncPipLayer();
+  // 藏起来之后要在浮动栏留个入口，否则就再也叫不回来了
+  els.pipToggle.classList.toggle('hidden', !els.pipRemote.srcObject);
+}
+
+function showRemotePip(): void {
+  if (!els.pipRemote.srcObject) return;
+  slotOf(els.pipRemote)?.classList.remove('hidden');
+  syncPipLayer();
+  els.pipToggle.classList.add('hidden');
+}
+
+async function popOutRemote(): Promise<void> {
+  if (!document.pictureInPictureEnabled) {
+    toast('这个浏览器不支持原生浮窗');
+    return;
+  }
+  try {
+    if (document.pictureInPictureElement) {
+      await document.exitPictureInPicture();
+      return;
+    }
+    await els.pipRemote.requestPictureInPicture();
+  } catch (err) {
+    toast(`浮窗失败：${(err as Error).message}`);
+  }
 }
 
 function startLevelLoop(): void {
@@ -521,6 +558,19 @@ async function init(): Promise<void> {
 
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
+
+  // 对方摄像头的悬浮窗：可拖动、可隐藏、可弹到系统浮窗
+  const remoteSlot = slotOf(els.pipRemote);
+  if (remoteSlot) makeDraggable(remoteSlot);
+  els.pipRemoteClose.addEventListener('click', hideRemotePip);
+  els.pipToggle.addEventListener('click', showRemotePip);
+  els.pipFloat.addEventListener('click', () => void popOutRemote());
+  if (!document.pictureInPictureEnabled) els.pipFloat.classList.add('hidden');
+
+  document.addEventListener('fullscreenchange', () => {
+    // 全屏时只保留对方的摄像头，自己的小窗收掉（CSS 里控制）
+    document.body.classList.toggle('is-fullscreen', !!document.fullscreenElement);
+  });
   els.landscape.addEventListener('click', () => void enterLandscape());
   els.fullscreen.addEventListener('click', () => void toggleFullscreen());
   els.video.addEventListener('dblclick', () => void toggleFullscreen());

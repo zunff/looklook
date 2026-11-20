@@ -67,6 +67,7 @@
         <button class="btn" id="mic-btn">🎤 开麦</button>
         <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
         <button class="btn" id="camera-btn">📷 开摄像头</button>
+        <button class="btn hidden" id="pip-toggle" title="显示对方摄像头">👁 显示对方</button>
       </div>
       <p class="hint">
         双方都可以单独开关自己的麦克风和摄像头。建议戴耳机 —— 外放时浏览器会把播放中的声音
@@ -84,6 +85,10 @@
         <div class="pip-slot pip-remote hidden">
           <video id="pip-remote" autoplay playsinline></video>
           <span class="pip-off">摄像头已关</span>
+          <div class="pip-actions">
+            <button class="pip-btn" id="pip-float" title="浮窗：切换到别的标签页也不会消失">⧉</button>
+            <button class="pip-btn" id="pip-remote-close" title="隐藏">×</button>
+          </div>
         </div>
         <div class="pip-slot pip-local hidden">
           <video id="pip-local" autoplay playsinline muted></video>

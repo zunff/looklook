@@ -17,6 +17,10 @@
       <div class="pip-slot pip-remote hidden">
         <video id="pip-remote" autoplay playsinline></video>
         <span class="pip-off">摄像头已关</span>
+        <div class="pip-actions">
+          <button class="pip-btn" id="pip-float" title="浮窗：切换到别的标签页也不会消失">⧉</button>
+          <button class="pip-btn" id="pip-remote-close" title="隐藏">×</button>
+        </div>
       </div>
       <div class="pip-slot pip-local hidden">
         <video id="pip-local" autoplay playsinline muted></video>
@@ -30,6 +34,7 @@
     <span class="pill" id="voice-pill">语音未开启</span>
     <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
     <button class="btn icon" id="mic-btn" title="开麦">🎤</button>
+    <button class="btn icon hidden" id="pip-toggle" title="显示对方摄像头">👁</button>
     <button class="btn icon" id="camera-btn" title="摄像头">📷</button>
     <button class="btn icon" id="landscape" title="横屏播放">↻</button>
     <button class="btn icon" id="fullscreen" title="全屏">⛶</button>

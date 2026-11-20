@@ -2,6 +2,7 @@
 
 import { AudioLevel } from './audio-level.js';
 import { Camera } from './camera.js';
+import { makeDraggable } from './draggable.js';
 import { describeSilence, detectCaptureCapability, diagnoseCapture } from './capture-audio.js';
 import type { CaptureProblem } from './capture-audio.js';
 import { Mic } from './mic.js';
@@ -33,6 +34,9 @@ const els = {
   pipLocal: must<HTMLVideoElement>('#pip-local'),
   pipRemote: must<HTMLVideoElement>('#pip-remote'),
   pipLayer: must('#pip-layer'),
+  pipFloat: must<HTMLButtonElement>('#pip-float'),
+  pipRemoteClose: must<HTMLButtonElement>('#pip-remote-close'),
+  pipToggle: must<HTMLButtonElement>('#pip-toggle'),
   statState: must('#stat-state'),
   statBitrate: must('#stat-bitrate'),
   statRes: must('#stat-res'),
@@ -448,8 +452,47 @@ function renderCameraButton(): void {
 function attachRemoteCamera(stream: MediaStream): void {
   els.pipRemote.srcObject = stream;
   slotOf(els.pipRemote)?.classList.remove('hidden');
+  els.pipToggle.classList.add('hidden');
   syncPipLayer();
   void els.pipRemote.play().catch(() => {});
+}
+
+// ---------------------------------------------------------------- 画中画控制
+
+function hideRemotePip(): void {
+  slotOf(els.pipRemote)?.classList.add('hidden');
+  syncPipLayer();
+  els.pipToggle.classList.toggle('hidden', !els.pipRemote.srcObject);
+}
+
+function showRemotePip(): void {
+  if (!els.pipRemote.srcObject) return;
+  slotOf(els.pipRemote)?.classList.remove('hidden');
+  syncPipLayer();
+  els.pipToggle.classList.add('hidden');
+}
+
+/**
+ * 弹到操作系统的画中画窗口。
+ *
+ * 这是房主端「跨标签页」的正解：DOM 里的浮层会跟着标签页一起被切走，
+ * 而原生 PiP 是一个独立的置顶窗口，切到芒果TV 那个标签页也照样看得见对方。
+ */
+async function popOutRemote(): Promise<void> {
+  if (!document.pictureInPictureEnabled) {
+    toast('这个浏览器不支持原生浮窗，请用桌面版 Chrome');
+    return;
+  }
+  try {
+    if (document.pictureInPictureElement) {
+      await document.exitPictureInPicture();
+      return;
+    }
+    await els.pipRemote.requestPictureInPicture();
+    toast('已弹出浮窗，切到别的标签页也不会消失', 4000);
+  } catch (err) {
+    toast(`浮窗失败：${(err as Error).message}`);
+  }
 }
 
 /** 采集刚建立时就能判断的硬问题（选错了共享对象 / 没勾音频框） */
@@ -675,6 +718,17 @@ async function init(): Promise<void> {
   els.stopCapture.addEventListener('click', () => stopCapture());
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
+
+  const remoteSlot = slotOf(els.pipRemote);
+  if (remoteSlot) makeDraggable(remoteSlot);
+  els.pipRemoteClose.addEventListener('click', hideRemotePip);
+  els.pipToggle.addEventListener('click', showRemotePip);
+  els.pipFloat.addEventListener('click', () => void popOutRemote());
+  if (!document.pictureInPictureEnabled) els.pipFloat.classList.add('hidden');
+
+  document.addEventListener('fullscreenchange', () => {
+    document.body.classList.toggle('is-fullscreen', !!document.fullscreenElement);
+  });
   els.audioWarningFix.addEventListener('click', () => void startCapture());
   renderMicButton();
   renderCameraButton();
