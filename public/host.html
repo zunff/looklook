@@ -2,49 +2,66 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d10" />
   <title>房主端 · looklook</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="wrap wide">
-    <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
-      <h1 style="margin: 0;">房主端</h1>
-      <div class="row">
+    <header class="page-head">
+      <h1>房主端</h1>
+      <div class="pill-row">
         <span class="pill" id="ws-pill">信令未连接</span>
         <span class="pill" id="peer-pill">对方离线</span>
+        <span class="pill" id="voice-pill">语音未开启</span>
       </div>
-    </div>
+    </header>
+
     <p class="lead">先创建房间，再选择要共享的标签页。切走标签页不影响共享。</p>
 
-    <!-- 1. 房间 -->
+    <div class="card danger hidden" id="capture-unsupported">
+      <h3>这台设备不能当房主</h3>
+      <p>手机浏览器没有 <code>getDisplayMedia</code>，无法共享屏幕。</p>
+      <p>请用电脑上的 Chrome 作为房主，手机只用来观看。</p>
+    </div>
+
     <div class="card" id="room-card">
       <h2>1 · 房间</h2>
       <div class="row">
         <button class="btn primary" id="create-room">创建房间</button>
-        <span class="mono" id="room-code" style="color: var(--muted);"></span>
+        <span class="mono muted" id="room-code"></span>
       </div>
       <div class="share-link hidden" id="share-box">
         <span class="label">发给对方</span>
         <a id="share-url" href="#"></a>
-        <button class="btn ghost" id="copy-link" style="margin-left: auto; padding: 4px 10px; font-size: 13px;">复制</button>
+        <button class="btn ghost small" id="copy-link">复制</button>
       </div>
     </div>
 
-    <!-- 2. 采集 -->
     <div class="card">
-      <h2>2 · 共享哪个画面</h2>
+      <h2>2 · 共享画面</h2>
       <div class="row">
         <button class="btn primary big" id="start-capture" disabled>选择标签页并开始</button>
         <button class="btn" id="stop-capture" disabled>停止共享</button>
       </div>
-      <p class="gallery-hint">
-        在弹出的选择框里选你要播的那个 <b>Chrome 标签页</b>，
+      <p class="hint">
+        在弹出的选择框里选你要播的那个 <b>浏览器标签页</b>，
         并务必勾选左下角的 <b>「同时分享标签页音频」</b> —— 否则对方听不到声音。
       </p>
     </div>
 
-    <!-- 预览 -->
+    <div class="card">
+      <h2>3 · 语音</h2>
+      <div class="row">
+        <button class="btn" id="mic-btn">🎤 开麦</button>
+        <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+      </div>
+      <p class="hint">
+        建议戴耳机。外放时浏览器会把播放中的声音当成回声消掉，对方会听不清你说话。
+      </p>
+    </div>
+
     <div class="preview" id="preview">
       <div class="placeholder" id="preview-placeholder">还没有开始共享</div>
       <video id="local-video" muted autoplay playsinline></video>
@@ -59,7 +76,7 @@
       <div class="stat"><div class="k">丢包</div><div class="v" id="stat-loss">—</div></div>
     </div>
 
-    <div class="card warn" style="margin-top: 20px;">
+    <div class="card warn mt">
       <h3>画面是黑的？</h3>
       <p>
         说明平台的 DRM 拦截了屏幕捕获。会员内容常见，免费内容一般不会。
@@ -68,13 +85,11 @@
     </div>
 
     <div class="card">
-      <h3 style="margin: 0 0 8px; font-size: 15px;">对方看到的将会是</h3>
-      <p class="mono" id="viewer-preview" style="margin: 0; word-break: break-all;">—</p>
+      <h3 class="card-title">对方看到的将会是</h3>
+      <p class="mono hint" id="viewer-preview">—</p>
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
-
-  <script type="module" src="/host.js"></script>
+  <script type="module" src="/client/host.js"></script>
 </body>
 </html>

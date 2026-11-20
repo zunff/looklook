@@ -1,17 +1,20 @@
 import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join, extname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, WebSocket } from 'ws';
+
+import type { IceServerConfig, Role } from '../shared/protocol.js';
 
 // ---------------------------------------------------------------- .env
 
-// 极简 .env 加载器，省掉 dotenv 依赖。已存在的真实环境变量优先。
-function loadEnv() {
-  const envPath = fileURLToPath(new URL('../.env', import.meta.url));
-  let raw;
+/** 极简 .env 加载器，省掉 dotenv 依赖。已存在的真实环境变量优先。 */
+function loadEnv(): void {
+  const envPath = fileURLToPath(new URL('../../.env', import.meta.url));
+  let raw: string;
   try {
     raw = readFileSync(envPath, 'utf8');
   } catch {
@@ -36,57 +39,70 @@ function loadEnv() {
 
 loadEnv();
 
-const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
-const PORT = Number(process.env.PORT || 8080);
-// 生产环境建议绑定 127.0.0.1，只让前置的 nginx 访问
-const HOST = process.env.HOST || '0.0.0.0';
+// ---------------------------------------------------------------- 配置
 
-// 房间闲置多久后回收（毫秒）
+const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
+const PORT = Number(process.env.PORT ?? 8080);
+const HOST = process.env.HOST ?? '0.0.0.0';
+
+/** 房间闲置多久后回收 */
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
-// WebSocket 心跳间隔
+/** 空房间多久后回收 */
+const EMPTY_ROOM_TTL_MS = 60 * 60 * 1000;
+/** WebSocket 心跳间隔 */
 const HEARTBEAT_MS = 30_000;
 
-// ---------------------------------------------------------------- ICE 配置
+const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
+  { urls: ['stun:stun.l.google.com:19302'] },
+  { urls: ['stun:stun.qq.com:3478'] },
+];
 
-function loadIceServers() {
+function loadIceServers(): IceServerConfig[] {
   const raw = process.env.ICE_SERVERS;
   if (raw) {
     try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length) return parsed;
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed as IceServerConfig[];
     } catch (err) {
-      console.warn('[warn] ICE_SERVERS 不是合法 JSON，回退到默认 STUN:', err.message);
+      console.warn('[warn] ICE_SERVERS 不是合法 JSON，回退到默认 STUN:', (err as Error).message);
     }
   }
-  return [
-    { urls: ['stun:stun.l.google.com:19302'] },
-    { urls: ['stun:stun.qq.com:3478'] },
-  ];
+  return DEFAULT_ICE_SERVERS;
 }
 
 const ICE_SERVERS = loadIceServers();
 
 // ---------------------------------------------------------------- 房间
 
-// 去掉容易看错的 0/1/i/l/o
 const ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';
+const WS_OPEN = WebSocket.OPEN;
 
-function newRoomId() {
+interface Room {
+  id: string;
+  hostKey: string;
+  host: WebSocket | null;
+  viewer: WebSocket | null;
+  createdAt: number;
+  lastActive: number;
+}
+
+type LiveSocket = WebSocket & { isAlive?: boolean };
+
+function newRoomId(): string {
   const bytes = randomBytes(6);
   let id = '';
   for (const byte of bytes) id += ALPHABET[byte % ALPHABET.length];
   return id;
 }
 
-const secret = (bytes = 24) => randomBytes(bytes).toString('base64url');
+const secret = (bytes = 24): string => randomBytes(bytes).toString('base64url');
 
-/** @type {Map<string, {id:string, hostKey:string, host:any, viewer:any, createdAt:number, lastActive:number}>} */
-const rooms = new Map();
+const rooms = new Map<string, Room>();
 
-function createRoom() {
+function createRoom(): Room {
   let id = newRoomId();
   while (rooms.has(id)) id = newRoomId();
-  const room = {
+  const room: Room = {
     id,
     hostKey: secret(),
     host: null,
@@ -103,15 +119,13 @@ setInterval(() => {
   for (const [id, room] of rooms) {
     const idle = now - room.lastActive;
     const empty = !room.host && !room.viewer;
-    if (idle > ROOM_TTL_MS || (empty && idle > 60 * 60 * 1000)) {
-      rooms.delete(id);
-    }
+    if (idle > ROOM_TTL_MS || (empty && idle > EMPTY_ROOM_TTL_MS)) rooms.delete(id);
   }
 }, 60_000).unref();
 
 // ---------------------------------------------------------------- 静态文件
 
-const MIME = {
+const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -120,13 +134,14 @@ const MIME = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
+  '.map': 'application/json; charset=utf-8',
 };
 
-async function sendFile(res, filePath) {
+async function sendFile(res: ServerResponse, filePath: string): Promise<void> {
   try {
     const body = await readFile(filePath);
     res.writeHead(200, {
-      'content-type': MIME[extname(filePath)] || 'application/octet-stream',
+      'content-type': MIME[extname(filePath)] ?? 'application/octet-stream',
       'cache-control': 'no-cache',
       'x-content-type-options': 'nosniff',
     });
@@ -137,7 +152,7 @@ async function sendFile(res, filePath) {
   }
 }
 
-function json(res, status, payload) {
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -147,72 +162,82 @@ function json(res, status, payload) {
 
 // ---------------------------------------------------------------- HTTP
 
-const server = createServer(async (req, res) => {
-  let url;
+const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+  void handleRequest(req, res);
+});
+
+async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  let url: URL;
   try {
-    url = new URL(req.url, 'http://localhost');
+    url = new URL(req.url ?? '/', 'http://localhost');
   } catch {
-    return json(res, 400, { error: 'bad request' });
+    sendJson(res, 400, { error: 'bad request' });
+    return;
   }
 
-  let pathname;
+  let pathname: string;
   try {
     pathname = decodeURIComponent(url.pathname);
   } catch {
-    return json(res, 400, { error: 'bad path' });
+    sendJson(res, 400, { error: 'bad path' });
+    return;
   }
 
   if (pathname === '/api/room' && req.method === 'POST') {
     const room = createRoom();
     console.log(`[room] created ${room.id}`);
-    return json(res, 200, { roomId: room.id, hostKey: room.hostKey });
+    sendJson(res, 200, { roomId: room.id, hostKey: room.hostKey });
+    return;
   }
 
   if (pathname === '/api/ice') {
-    return json(res, 200, { iceServers: ICE_SERVERS });
+    sendJson(res, 200, { iceServers: ICE_SERVERS });
+    return;
   }
 
-  if (pathname === '/reload-ice') {
-    // 改完 .env 重启更省事，这里只是给调试用
-    return json(res, 200, { iceServers: ICE_SERVERS });
+  if (pathname === '/api/health') {
+    sendJson(res, 200, { ok: true, rooms: rooms.size, uptime: Math.round(process.uptime()) });
+    return;
   }
 
   if (pathname === '/' || pathname === '') {
-    return sendFile(res, join(PUBLIC_DIR, 'index.html'));
+    await sendFile(res, join(PUBLIC_DIR, 'index.html'));
+    return;
   }
   if (pathname === '/host') {
-    return sendFile(res, join(PUBLIC_DIR, 'host.html'));
+    await sendFile(res, join(PUBLIC_DIR, 'host.html'));
+    return;
   }
   if (pathname.startsWith('/w/') || pathname === '/watch') {
-    return sendFile(res, join(PUBLIC_DIR, 'watch.html'));
+    await sendFile(res, join(PUBLIC_DIR, 'watch.html'));
+    return;
   }
 
   // join() 会消掉前导斜杠并规范化，天然挡住 ../ 穿越
-  return sendFile(res, join(PUBLIC_DIR, normalize(pathname)));
-});
+  await sendFile(res, join(PUBLIC_DIR, normalize(pathname)));
+}
 
 // ---------------------------------------------------------------- 信令
 
 const wss = new WebSocketServer({ server, path: '/signal' });
 
-const WS_OPEN = 1;
-
-function sendTo(socket, payload) {
-  if (socket && socket.readyState === WS_OPEN) {
-    socket.send(JSON.stringify(payload));
-  }
+function sendTo(socket: WebSocket | null, payload: unknown): void {
+  if (socket && socket.readyState === WS_OPEN) socket.send(JSON.stringify(payload));
 }
 
-wss.on('connection', (ws, req) => {
-  const url = new URL(req.url, 'http://localhost');
+const isOnline = (socket: WebSocket | null): boolean => !!socket && socket.readyState === WS_OPEN;
+
+wss.on('connection', (ws: LiveSocket, req: IncomingMessage) => {
+  const url = new URL(req.url ?? '/', 'http://localhost');
   const roomId = url.searchParams.get('room');
-  const role = url.searchParams.get('role');
+  const roleParam = url.searchParams.get('role');
   const key = url.searchParams.get('key');
 
-  if (role !== 'host' && role !== 'viewer') {
+  if (roleParam !== 'host' && roleParam !== 'viewer') {
     ws.close(4000, 'bad role');
     return;
   }
+  const role: Role = roleParam;
 
   const room = roomId ? rooms.get(roomId) : null;
   if (!room) {
@@ -229,45 +254,43 @@ wss.on('connection', (ws, req) => {
   if (previous && previous !== ws) {
     try {
       previous.close(4002, 'replaced');
-    } catch {}
+    } catch {
+      /* 已经关了就算了 */
+    }
   }
 
   room[role] = ws;
   room.lastActive = Date.now();
 
-  const peerRole = role === 'host' ? 'viewer' : 'host';
-  const peer = () => room[peerRole];
-  const online = (socket) => !!socket && socket.readyState === WS_OPEN;
+  const peerRole: Role = role === 'host' ? 'viewer' : 'host';
+  const peer = (): WebSocket | null => room[peerRole];
 
   ws.isAlive = true;
   ws.on('pong', () => {
     ws.isAlive = true;
   });
 
-  sendTo(ws, {
-    type: 'hello',
-    role,
-    roomId,
-    peerOnline: online(peer()),
-  });
+  sendTo(ws, { type: 'hello', role, roomId, peerOnline: isOnline(peer()) });
   sendTo(peer(), { type: role === 'host' ? 'host-online' : 'viewer-online' });
 
-  console.log(`[signal] ${role} joined ${roomId} (peer ${online(peer()) ? 'online' : 'offline'})`);
+  console.log(`[signal] ${role} joined ${roomId} (peer ${isOnline(peer()) ? 'online' : 'offline'})`);
 
-  ws.on('message', (data) => {
+  ws.on('message', (data: Buffer | ArrayBuffer | Buffer[]) => {
     room.lastActive = Date.now();
-    let msg;
+    let msg: unknown;
     try {
-      msg = JSON.parse(data);
+      msg = JSON.parse(String(data));
     } catch {
       return;
     }
-    if (!msg || typeof msg.type !== 'string') return;
+    const type = (msg as { type?: unknown } | null)?.type;
+    if (typeof type !== 'string') return;
 
-    if (msg.type === 'ping') {
-      sendTo(ws, { type: 'pong', t: msg.t });
+    if (type === 'ping') {
+      sendTo(ws, { type: 'pong', t: (msg as { t?: number }).t });
       return;
     }
+    // 其余一律原样转给对端 —— 服务端不解析 SDP，也不该关心有几个通道
     sendTo(peer(), msg);
   });
 
@@ -283,12 +306,15 @@ wss.on('connection', (ws, req) => {
   ws.on('error', () => {
     try {
       ws.close();
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   });
 });
 
 setInterval(() => {
-  for (const ws of wss.clients) {
+  for (const client of wss.clients) {
+    const ws = client as LiveSocket;
     if (ws.isAlive === false) {
       ws.terminate();
       continue;
@@ -296,18 +322,32 @@ setInterval(() => {
     ws.isAlive = false;
     try {
       ws.ping();
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   }
 }, HEARTBEAT_MS).unref();
 
 // ---------------------------------------------------------------- 启动
 
 server.listen(PORT, HOST, () => {
-  const turn = ICE_SERVERS.some((s) => String(s.urls ?? '').includes('turn:'));
+  const hasTurn = ICE_SERVERS.some((s) => String(s.urls).includes('turn:'));
   console.log('');
   console.log(`  looklook 已启动  (${HOST}:${PORT})`);
   console.log(`  → 房主端  http://localhost:${PORT}/host`);
   console.log(`  → 观众端  http://localhost:${PORT}/w/<房间码>`);
-  console.log(`  → ICE    ${ICE_SERVERS.length} 个服务器${turn ? '（含 TURN）' : '（仅 STUN，跨网失败率会偏高）'}`);
+  console.log(
+    `  → ICE    ${ICE_SERVERS.length} 个服务器${hasTurn ? '（含 TURN）' : '（仅 STUN，跨网失败率会偏高）'}`,
+  );
   console.log('');
 });
+
+function shutdown(signal: string): void {
+  console.log(`\n[shutdown] ${signal}`);
+  for (const client of wss.clients) client.close(1001, 'server shutting down');
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

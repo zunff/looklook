@@ -1,17 +1,26 @@
 {
   "name": "looklook",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "一对一私密低延迟同屏观看 —— 房主共享浏览器标签页，对方在自己的网页上看",
-  "scripts": {
-    "start": "node server/index.js",
-    "dev": "node --watch server/index.js"
-  },
+  "packageManager": "pnpm@9.15.4",
+  "description": "一对一私密低延迟同屏观看 + 语音 —— 房主共享标签页，对方在自己的网页上看",
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node dist/server/index.js",
+    "dev": "node scripts/build.mjs && node --watch dist/server/index.js",
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "clean": "rm -rf dist"
   },
   "dependencies": {
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.7.2"
   }
 }

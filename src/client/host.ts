@@ -1,0 +1,494 @@
+/** 房主端：采集标签页 + 麦克风，两个通道各一条 PeerConnection */
+
+import { Mic } from './mic.js';
+import { PeerLink } from './rtc.js';
+import type { PeerStats } from './rtc.js';
+import { Signaling } from './signaling.js';
+import { must, setPill, toast, formatBitrate, canCaptureScreen, canCaptureMic } from './ui.js';
+import type { AnyMessage, Channel, IceServerConfig, SignalMessage } from '../shared/protocol.js';
+
+const STORAGE_KEY = 'looklook.host';
+
+const els = {
+  createRoom: must<HTMLButtonElement>('#create-room'),
+  roomCode: must('#room-code'),
+  shareBox: must('#share-box'),
+  shareUrl: must<HTMLAnchorElement>('#share-url'),
+  copyLink: must<HTMLButtonElement>('#copy-link'),
+  startCapture: must<HTMLButtonElement>('#start-capture'),
+  stopCapture: must<HTMLButtonElement>('#stop-capture'),
+  previewPlaceholder: must('#preview-placeholder'),
+  localVideo: must<HTMLVideoElement>('#local-video'),
+  wsPill: must('#ws-pill'),
+  peerPill: must('#peer-pill'),
+  voicePill: must('#voice-pill'),
+  micBtn: must<HTMLButtonElement>('#mic-btn'),
+  micLevel: must('#mic-level'),
+  statState: must('#stat-state'),
+  statBitrate: must('#stat-bitrate'),
+  statRes: must('#stat-res'),
+  statFps: must('#stat-fps'),
+  statRtt: must('#stat-rtt'),
+  statLoss: must('#stat-loss'),
+  viewerPreview: must('#viewer-preview'),
+  unsupported: must('#capture-unsupported'),
+};
+
+const state = {
+  roomId: null as string | null,
+  hostKey: null as string | null,
+  iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] as IceServerConfig[],
+  signaling: null as Signaling | null,
+  stream: null as MediaStream | null,
+  mediaLink: null as PeerLink | null,
+  voiceLink: null as PeerLink | null,
+  mic: new Mic(),
+  peerOnline: false,
+  levelLoop: 0,
+};
+
+// ---------------------------------------------------------------- 房间
+
+async function createRoom(): Promise<void> {
+  els.createRoom.disabled = true;
+  try {
+    const res = await fetch('/api/room', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as { roomId: string; hostKey: string };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    applyRoom(data);
+    connectSignaling();
+    toast('房间已创建，把链接发给对方');
+  } catch (err) {
+    toast(`创建房间失败：${(err as Error).message}`);
+  } finally {
+    els.createRoom.disabled = false;
+  }
+}
+
+function applyRoom(room: { roomId: string; hostKey: string }): void {
+  state.roomId = room.roomId;
+  state.hostKey = room.hostKey;
+
+  const watchUrl = new URL(`/w/${room.roomId}`, location.origin).toString();
+  els.roomCode.textContent = `房间码 ${room.roomId}`;
+  els.shareBox.classList.remove('hidden');
+  els.shareUrl.textContent = watchUrl;
+  els.shareUrl.href = watchUrl;
+  els.viewerPreview.textContent = watchUrl;
+  els.startCapture.disabled = false;
+}
+
+async function copyLink(): Promise<void> {
+  const text = els.shareUrl.textContent ?? '';
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('链接已复制');
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(els.shareUrl);
+    const sel = getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    toast('请按 ⌘C 复制已选中的链接');
+  }
+}
+
+// ---------------------------------------------------------------- 采集
+
+const allowAnySurface = new URLSearchParams(location.search).get('capture') === 'any';
+
+const VIDEO_CONSTRAINTS: MediaTrackConstraints = {
+  frameRate: { ideal: 30, max: 30 },
+  width: { ideal: 1920 },
+  height: { ideal: 1080 },
+};
+
+const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+  sampleRate: 48000,
+  channelCount: 2,
+};
+
+async function startCapture(): Promise<void> {
+  if (!canCaptureScreen()) {
+    toast('当前浏览器不支持屏幕共享，请用桌面版 Chrome');
+    return;
+  }
+
+  els.startCapture.disabled = true;
+  let stream: MediaStream;
+  try {
+    const constraints: DisplayMediaStreamOptions = {
+      video: VIDEO_CONSTRAINTS,
+      audio: AUDIO_CONSTRAINTS,
+      ...(allowAnySurface
+        ? {}
+        : {
+            preferCurrentTab: true,
+            selfBrowserSurface: 'include',
+            surfaceSwitching: 'exclude',
+            systemAudio: 'exclude',
+            monitorTypeSurfaces: 'exclude',
+          }),
+    } as DisplayMediaStreamOptions;
+    stream = await navigator.mediaDevices.getDisplayMedia(constraints);
+  } catch (err) {
+    els.startCapture.disabled = false;
+    const name = (err as Error).name;
+    toast(name === 'NotAllowedError' ? '已取消选择，或浏览器拒绝了共享权限' : `采集失败：${(err as Error).message}`);
+    return;
+  }
+
+  state.stream = stream;
+  els.localVideo.srcObject = stream;
+  els.previewPlaceholder.classList.add('hidden');
+  els.stopCapture.disabled = false;
+  els.startCapture.textContent = '重新选择标签页';
+
+  const [videoTrack] = stream.getVideoTracks();
+  if (videoTrack) {
+    // 影视内容优先流畅度，掉帧比掉清晰度更难受
+    videoTrack.contentHint = 'motion';
+    videoTrack.addEventListener('ended', () => stopCapture('你停止了共享'));
+  } else {
+    toast('没有拿到视频轨道');
+  }
+
+  if (stream.getAudioTracks().length === 0) {
+    toast('注意：没有采集到音频。重新选择时请勾选「同时分享标签页音频」', 6000);
+  }
+
+  if (state.peerOnline) openMediaLink();
+}
+
+function stopCapture(reason = '已停止共享'): void {
+  state.signaling?.send({ type: 'bye', channel: 'media' });
+
+  state.stream?.getTracks().forEach((t) => t.stop());
+  state.stream = null;
+  els.localVideo.srcObject = null;
+  els.previewPlaceholder.classList.remove('hidden');
+  els.stopCapture.disabled = true;
+  els.startCapture.disabled = false;
+  els.startCapture.textContent = '选择标签页并开始';
+
+  closeLink('media');
+  resetMediaStats();
+  if (reason) toast(reason);
+}
+
+// ---------------------------------------------------------------- 通道
+
+function sendSignal(msg: SignalMessage): void {
+  state.signaling?.send(msg);
+}
+
+function newLink(channel: Channel): PeerLink {
+  return new PeerLink({
+    channel,
+    iceServers: state.iceServers,
+    // 观众侧是 polite，房主侧不是 —— 冲突时总让步给观众，避免两边互相回滚
+    polite: false,
+    send: sendSignal,
+    onState: (s) => {
+      if (channel === 'media') {
+        els.statState.textContent = s;
+        if (s === 'connected') setPill(els.peerPill, '对方已连接', 'ok');
+        else if (s === 'failed') setPill(els.peerPill, '连接失败', 'bad');
+        else if (s === 'disconnected') setPill(els.peerPill, '连接不稳定', 'warn');
+      } else {
+        if (s === 'connected') {
+          setPill(els.voicePill, '语音已连接', 'ok');
+          ensureLevelLoop();
+        } else if (s === 'failed') {
+          setPill(els.voicePill, '语音连接失败', 'bad');
+        }
+      }
+    },
+    onStats: (stats) => {
+      if (channel === 'media') renderMediaStats(stats);
+    },
+  });
+}
+
+function openMediaLink(): void {
+  if (!state.stream || !state.peerOnline) return;
+  closeLink('media');
+
+  const link = newLink('media');
+  state.mediaLink = link;
+
+  for (const track of state.stream.getTracks()) {
+    link.addTrack(track, state.stream);
+  }
+  link.startStats();
+  // addTrack 会触发 onnegotiationneeded，offer 自动发出去
+}
+
+function openVoiceLink(): void {
+  if (state.voiceLink) return;
+  const link = newLink('voice');
+  state.voiceLink = link;
+
+  const track = state.mic.audioTrack;
+  if (track) link.addTrack(track, new MediaStream([track]));
+  else link.reserveAudioSlot();
+}
+
+function closeLink(channel: Channel): void {
+  if (channel === 'media') {
+    state.mediaLink?.close();
+    state.mediaLink = null;
+  } else {
+    state.voiceLink?.close();
+    state.voiceLink = null;
+  }
+}
+
+// ---------------------------------------------------------------- 麦克风
+
+async function toggleMic(): Promise<void> {
+  if (!canCaptureMic()) {
+    toast('当前浏览器不支持麦克风采集（需要 https 或 localhost）');
+    return;
+  }
+
+  if (state.mic.isOpen) {
+    const next = !state.mic.muted;
+    state.mic.setMuted(next);
+    sendSignal({ type: 'voice-state', on: !next });
+    renderMicButton();
+    return;
+  }
+
+  els.micBtn.disabled = true;
+  try {
+    const track = await state.mic.open();
+    await ensureVoiceLinkWith(track);
+    sendSignal({ type: 'voice-state', on: true });
+    renderMicButton();
+    ensureLevelLoop();
+    toast('已开麦 —— 建议戴耳机，否则会听到回声');
+  } catch (err) {
+    toast(`麦克风打开失败：${(err as Error).message}`);
+  } finally {
+    els.micBtn.disabled = false;
+  }
+}
+
+async function ensureVoiceLinkWith(track: MediaStreamTrack): Promise<void> {
+  if (!state.voiceLink) {
+    const link = newLink('voice');
+    state.voiceLink = link;
+    link.addTrack(track, new MediaStream([track]));
+    return;
+  }
+  // 已经协商过就只换轨道，不重新协商
+  const senders = state.voiceLink.pc.getSenders();
+  if (senders.length === 0) {
+    state.voiceLink.addTrack(track, new MediaStream([track]));
+  } else {
+    await senders[0]?.replaceTrack(track);
+  }
+}
+
+function renderMicButton(): void {
+  const open = state.mic.isOpen;
+  const muted = state.mic.muted;
+  if (!open) {
+    els.micBtn.textContent = '🎤 开麦';
+    els.micBtn.classList.remove('on');
+  } else if (muted) {
+    els.micBtn.textContent = '🔇 已静音';
+    els.micBtn.classList.add('on');
+  } else {
+    els.micBtn.textContent = '🎙 正在说话';
+    els.micBtn.classList.add('on');
+  }
+  if (!open) setPill(els.voicePill, '语音未开启', '');
+}
+
+function ensureLevelLoop(): void {
+  if (state.levelLoop) return;
+  const tick = (): void => {
+    state.levelLoop = requestAnimationFrame(tick);
+    const level = state.mic.isOpen && !state.mic.muted ? state.mic.sampleLevel() : 0;
+    els.micLevel.style.setProperty('--level', level.toFixed(3));
+  };
+  state.levelLoop = requestAnimationFrame(tick);
+}
+
+// ---------------------------------------------------------------- 统计
+
+function resetMediaStats(): void {
+  for (const el of [els.statState, els.statBitrate, els.statRes, els.statFps, els.statRtt, els.statLoss]) {
+    el.textContent = '—';
+  }
+}
+
+function renderMediaStats(stats: PeerStats): void {
+  els.statBitrate.textContent = formatBitrate(stats.outBitrateBps);
+  if (stats.width && stats.height) els.statRes.textContent = `${stats.width}×${stats.height}`;
+  if (stats.fps !== undefined) els.statFps.textContent = `${stats.fps} fps`;
+  if (stats.rttMs !== undefined) els.statRtt.textContent = `${stats.rttMs} ms`;
+  if (stats.lossPct !== undefined) els.statLoss.textContent = `${stats.lossPct.toFixed(1)}%`;
+}
+
+// ---------------------------------------------------------------- 信令
+
+function connectSignaling(): void {
+  if (!state.roomId || !state.hostKey) return;
+
+  state.signaling = new Signaling({
+    roomId: state.roomId,
+    role: 'host',
+    hostKey: state.hostKey,
+    onStatus: (text, kind) => setPill(els.wsPill, text, kind),
+    onMessage: handleMessage,
+    onClose: (code) => {
+      setPeerOnline(false);
+      if (code === 4003 || code === 4004) {
+        localStorage.removeItem(STORAGE_KEY);
+        toast('房间已失效，请重新创建', 8000);
+      } else if (code === 4002) {
+        toast('这个房间在另一个页面也被打开了，本页已断开', 8000);
+      }
+    },
+  });
+  state.signaling.connect();
+}
+
+function handleMessage(msg: AnyMessage): void {
+  switch (msg.type) {
+    case 'hello':
+      setPeerOnline(msg.peerOnline);
+      break;
+
+    case 'viewer-online':
+      setPeerOnline(true);
+      if (state.stream) openMediaLink();
+      else toast('对方已进入房间，点「选择标签页并开始」');
+      if (state.mic.isOpen) openVoiceLink();
+      break;
+
+    case 'viewer-offline':
+      setPeerOnline(false);
+      closeLink('media');
+      closeLink('voice');
+      resetMediaStats();
+      break;
+
+    case 'offer': {
+      // 对端先发起的通道（比如对方先开麦），我们按需建链路再应答
+      if (msg.channel === 'voice' && !state.voiceLink) {
+        const link = newLink('voice');
+        state.voiceLink = link;
+        void link.handleMessage(msg);
+      } else {
+        const link = msg.channel === 'voice' ? state.voiceLink : state.mediaLink;
+        void link?.handleMessage(msg);
+      }
+      break;
+    }
+
+    case 'answer':
+    case 'ice': {
+      const link = msg.channel === 'voice' ? state.voiceLink : state.mediaLink;
+      void link?.handleMessage(msg);
+      break;
+    }
+
+    case 'renegotiate': {
+      const link = msg.channel === 'voice' ? state.voiceLink : state.mediaLink;
+      void link?.handleMessage(msg);
+      break;
+    }
+
+    case 'voice-state':
+      setPill(els.voicePill, msg.on ? '对方正在说话' : '对方已静音', msg.on ? 'ok' : '');
+      break;
+
+    case 'bye':
+      if (!msg.channel || msg.channel === 'media') {
+        closeLink('media');
+        resetMediaStats();
+        setPill(els.peerPill, '对方已停止观看', '');
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+function setPeerOnline(online: boolean): void {
+  state.peerOnline = online;
+  if (!online) setPill(els.peerPill, '对方离线', '');
+  else if (state.mediaLink?.pc.connectionState === 'connected') setPill(els.peerPill, '对方已连接', 'ok');
+  else setPill(els.peerPill, '对方在房间中', 'warn');
+}
+
+// ---------------------------------------------------------------- 启动
+
+async function loadIceServers(): Promise<void> {
+  try {
+    const res = await fetch('/api/ice');
+    const data = (await res.json()) as { iceServers?: IceServerConfig[] };
+    if (Array.isArray(data.iceServers) && data.iceServers.length > 0) state.iceServers = data.iceServers;
+  } catch {
+    /* 用默认 STUN 也能跑 */
+  }
+}
+
+async function init(): Promise<void> {
+  await loadIceServers();
+
+  if (!canCaptureScreen()) {
+    els.unsupported.classList.remove('hidden');
+    els.startCapture.disabled = true;
+  }
+
+  els.createRoom.addEventListener('click', () => void createRoom());
+  els.copyLink.addEventListener('click', () => void copyLink());
+  els.startCapture.addEventListener('click', () => void startCapture());
+  els.stopCapture.addEventListener('click', () => stopCapture());
+  els.micBtn.addEventListener('click', () => void toggleMic());
+  renderMicButton();
+
+  const saved = localStorage.getItem(STORAGE_KEY);
+  if (saved) {
+    try {
+      const parsed = JSON.parse(saved) as { roomId?: string; hostKey?: string };
+      if (parsed.roomId && parsed.hostKey) {
+        applyRoom({ roomId: parsed.roomId, hostKey: parsed.hostKey });
+        connectSignaling();
+      }
+    } catch {
+      /* 存的东西坏了就当没有 */
+    }
+  }
+
+  window.addEventListener('beforeunload', () => {
+    state.stream?.getTracks().forEach((t) => t.stop());
+    state.mic.close();
+    state.signaling?.close();
+  });
+
+  // 排查用的只读快照，刻意不暴露 hostKey
+  window.looklookDebug = () => ({
+    roomId: state.roomId,
+    peerOnline: state.peerOnline,
+    media: state.mediaLink?.pc.connectionState ?? null,
+    voice: state.voiceLink?.pc.connectionState ?? null,
+    voiceRecvAudio:
+      state.voiceLink?.pc.getReceivers().filter((r) => r.track?.kind === 'audio' && r.track.readyState === 'live')
+        .length ?? 0,
+    micOpen: state.mic.isOpen,
+    micMuted: state.mic.muted,
+  });
+}
+
+void init();

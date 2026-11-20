@@ -15,7 +15,7 @@ Environment=PORT=8080
 Environment=HOST=127.0.0.1
 # 如需 TURN，把 ICE_SERVERS 写进 /opt/looklook/.env（服务会自己加载）
 
-ExecStart=/usr/bin/node server/index.js
+ExecStart=/usr/bin/node dist/server/index.js
 Restart=always
 RestartSec=3
 

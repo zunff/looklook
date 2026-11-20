@@ -1,0 +1,307 @@
+import type { Channel, IceCandidate, IceServerConfig, SessionDescription, SignalMessage } from '../shared/protocol.js';
+
+/**
+ * 一条 RTCPeerConnection = 一个通道。
+ *
+ * 用「完美协商」（perfect negotiation）而不是固定的「房主 offer / 观众 answer」：
+ * 因为语音是双向的，观众开麦时也需要自己发起重协商。
+ * 冲突（glare）由 polite 一侧回滚解决，两侧谁是 polite 必须相反。
+ */
+
+export interface PeerStats {
+  outBitrateBps?: number;
+  inBitrateBps?: number;
+  width?: number;
+  height?: number;
+  fps?: number;
+  rttMs?: number;
+  lossPct?: number;
+}
+
+export interface PeerLinkOptions {
+  channel: Channel;
+  iceServers: IceServerConfig[];
+  /** 冲突时让这一步。两侧必须一个 true 一个 false */
+  polite: boolean;
+  send: (msg: SignalMessage) => void;
+  onState?: (state: RTCPeerConnectionState) => void;
+  onTrack?: (stream: MediaStream) => void;
+  onStats?: (stats: PeerStats) => void;
+}
+
+export class PeerLink {
+  readonly channel: Channel;
+  readonly pc: RTCPeerConnection;
+
+  private readonly opts: PeerLinkOptions;
+  private pendingIce: IceCandidate[] = [];
+  private makingOffer = false;
+  private ignoreOffer = false;
+  private statsTimer: number | undefined;
+  private lastOutBytes: number | null = null;
+  private lastOutAt = 0;
+  private lastInBytes: number | null = null;
+  private lastInAt = 0;
+
+  constructor(opts: PeerLinkOptions) {
+    this.opts = opts;
+    this.channel = opts.channel;
+
+    this.pc = new RTCPeerConnection({
+      iceServers: opts.iceServers as RTCIceServer[],
+      bundlePolicy: 'max-bundle',
+    });
+
+    this.pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        this.opts.send({
+          type: 'ice',
+          channel: this.channel,
+          candidate: event.candidate.toJSON(),
+        });
+      }
+    };
+
+    this.pc.onnegotiationneeded = () => {
+      void this.negotiate();
+    };
+
+    this.pc.ontrack = (event) => {
+      const [stream] = event.streams;
+      if (stream) {
+        this.opts.onTrack?.(stream);
+        return;
+      }
+      const fallback = new MediaStream();
+      for (const receiver of this.pc.getReceivers()) {
+        if (receiver.track) fallback.addTrack(receiver.track);
+      }
+      this.opts.onTrack?.(fallback);
+    };
+
+    this.pc.onconnectionstatechange = () => {
+      this.opts.onState?.(this.pc.connectionState);
+    };
+  }
+
+  addTrack(track: MediaStreamTrack, stream: MediaStream): void {
+    this.pc.addTrack(track, stream);
+  }
+
+  /** 预留一个可收可发的音频槽位，之后用 replaceTrack 填麦克风，避免多出多余的 transceiver */
+  reserveAudioSlot(): RTCRtpTransceiver {
+    return this.pc.addTransceiver('audio', { direction: 'sendrecv' });
+  }
+
+  async handleMessage(msg: SignalMessage): Promise<void> {
+    switch (msg.type) {
+      case 'offer':
+        await this.handleOffer(msg.sdp);
+        break;
+      case 'answer':
+        await this.handleAnswer(msg.sdp);
+        break;
+      case 'ice':
+        await this.handleIce(msg.candidate);
+        break;
+      case 'renegotiate':
+        // 对端主动要求重来一次
+        if (this.pc.signalingState === 'stable') this.pc.dispatchEvent(new Event('negotiationneeded'));
+        break;
+      default:
+        break;
+    }
+  }
+
+  startStats(intervalMs = 1000): void {
+    this.stopStats();
+    this.lastOutBytes = null;
+    this.lastInBytes = null;
+    this.lastOutAt = 0;
+    this.lastInAt = 0;
+    this.statsTimer = window.setInterval(() => {
+      void this.pollStats();
+    }, intervalMs);
+  }
+
+  stopStats(): void {
+    window.clearInterval(this.statsTimer);
+    this.statsTimer = undefined;
+  }
+
+  close(): void {
+    this.stopStats();
+    const pc = this.pc;
+    pc.onconnectionstatechange = null;
+    pc.onicecandidate = null;
+    pc.onnegotiationneeded = null;
+    pc.ontrack = null;
+    try {
+      pc.close();
+    } catch {
+      /* ignore */
+    }
+    this.pendingIce = [];
+  }
+
+  // -------------------------------------------------------------- 内部
+
+  private async negotiate(): Promise<void> {
+    try {
+      this.makingOffer = true;
+      // 无参 setLocalDescription 会自动生成 offer 或 answer
+      await this.pc.setLocalDescription();
+      const local = this.pc.localDescription;
+      if (!local) return;
+      this.opts.send({
+        type: 'offer',
+        channel: this.channel,
+        sdp: local.toJSON() as SessionDescription,
+      });
+    } catch (err) {
+      console.error(`[${this.channel}] 发起协商失败`, err);
+    } finally {
+      this.makingOffer = false;
+    }
+  }
+
+  private async handleOffer(sdp: SessionDescription): Promise<void> {
+    const description = sdp as RTCSessionDescriptionInit;
+    const collision = this.makingOffer || this.pc.signalingState !== 'stable';
+    this.ignoreOffer = !this.opts.polite && collision;
+
+    if (this.ignoreOffer) {
+      console.warn(`[${this.channel}] 同时发起协商，按 polite=${this.opts.polite} 忽略对方的 offer`);
+      return;
+    }
+
+    try {
+      if (collision) {
+        await Promise.all([
+          this.pc.setLocalDescription({ type: 'rollback' } as RTCLocalSessionDescriptionInit),
+          this.pc.setRemoteDescription(description),
+        ]);
+      } else {
+        await this.pc.setRemoteDescription(description);
+      }
+      await this.flushPendingIce();
+
+      await this.pc.setLocalDescription();
+      const local = this.pc.localDescription;
+      if (!local) return;
+      this.opts.send({
+        type: 'answer',
+        channel: this.channel,
+        sdp: local.toJSON() as SessionDescription,
+      });
+    } catch (err) {
+      console.error(`[${this.channel}] 处理 offer 失败`, err);
+    }
+  }
+
+  private async handleAnswer(sdp: SessionDescription): Promise<void> {
+    if (this.pc.signalingState !== 'have-local-offer') {
+      console.warn(`[${this.channel}] 忽略意外的 answer（当前状态 ${this.pc.signalingState}）`);
+      return;
+    }
+    try {
+      await this.pc.setRemoteDescription(sdp as RTCSessionDescriptionInit);
+      await this.flushPendingIce();
+    } catch (err) {
+      console.error(`[${this.channel}] 处理 answer 失败`, err);
+    }
+  }
+
+  private async handleIce(candidate: IceCandidate): Promise<void> {
+    if (this.ignoreOffer) return;
+    if (!this.pc.remoteDescription) {
+      this.pendingIce.push(candidate);
+      return;
+    }
+    try {
+      await this.pc.addIceCandidate(candidate as RTCIceCandidateInit);
+    } catch (err) {
+      console.warn(`[${this.channel}] 添加 ICE 候选失败`, err);
+    }
+  }
+
+  private async flushPendingIce(): Promise<void> {
+    const queued = this.pendingIce;
+    this.pendingIce = [];
+    for (const candidate of queued) {
+      try {
+        await this.pc.addIceCandidate(candidate as RTCIceCandidateInit);
+      } catch (err) {
+        console.warn(`[${this.channel}] 补投 ICE 失败`, err);
+      }
+    }
+  }
+
+  private async pollStats(): Promise<void> {
+    if (this.pc.connectionState !== 'connected') return;
+
+    let report: RTCStatsReport;
+    try {
+      report = await this.pc.getStats();
+    } catch {
+      return;
+    }
+
+    const stats: PeerStats = {};
+    let outbound: RTCOutboundRtpStreamStats | null = null;
+    let inbound: RTCInboundRtpStreamStats | null = null;
+    let remoteInbound: any = null;
+    let remoteOutbound: any = null;
+
+    report.forEach((entry) => {
+      const kind = (entry as { kind?: string; mediaType?: string }).kind ?? (entry as { mediaType?: string }).mediaType;
+      if (kind !== 'video') return;
+      if (entry.type === 'outbound-rtp') outbound = entry as RTCOutboundRtpStreamStats;
+      if (entry.type === 'inbound-rtp') inbound = entry as RTCInboundRtpStreamStats;
+      if (entry.type === 'remote-inbound-rtp') remoteInbound = entry;
+      if (entry.type === 'remote-outbound-rtp') remoteOutbound = entry;
+    });
+
+    const out = outbound as RTCOutboundRtpStreamStats | null;
+    if (out) {
+      const outBytes = out.bytesSent ?? 0;
+      const now = out.timestamp;
+      const prevBytes = this.lastOutBytes;
+      const prevAt = this.lastOutAt;
+      if (prevBytes !== null && prevAt > 0 && now > prevAt) {
+        stats.outBitrateBps = ((outBytes - prevBytes) * 8 * 1000) / (now - prevAt);
+      }
+      this.lastOutBytes = outBytes;
+      this.lastOutAt = now;
+      if (out.frameWidth) stats.width = out.frameWidth;
+      if (out.frameHeight) stats.height = out.frameHeight;
+      if (out.framesPerSecond !== undefined) stats.fps = Math.round(out.framesPerSecond);
+    }
+
+    const inc = inbound as RTCInboundRtpStreamStats | null;
+    if (inc) {
+      const inBytes = inc.bytesReceived ?? 0;
+      const now = inc.timestamp;
+      const prevBytes = this.lastInBytes;
+      const prevAt = this.lastInAt;
+      if (prevBytes !== null && prevAt > 0 && now > prevAt) {
+        stats.inBitrateBps = ((inBytes - prevBytes) * 8 * 1000) / (now - prevAt);
+      }
+      this.lastInBytes = inBytes;
+      this.lastInAt = now;
+      if (inc.frameWidth) stats.width = inc.frameWidth;
+      if (inc.frameHeight) stats.height = inc.frameHeight;
+      if (inc.framesPerSecond !== undefined) stats.fps = Math.round(inc.framesPerSecond);
+      const lost = inc.packetsLost;
+      const received = inc.packetsReceived;
+      if (lost !== undefined && received !== undefined && lost + received > 0) {
+        stats.lossPct = (lost / (lost + received)) * 100;
+      }
+    }
+
+    const rtt = remoteInbound?.roundTripTime ?? remoteOutbound?.roundTripTime;
+    if (typeof rtt === 'number') stats.rttMs = Math.round(rtt * 1000);
+
+    this.opts.onStats?.(stats);
+  }
+}
