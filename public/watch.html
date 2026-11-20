@@ -12,6 +12,7 @@
   <div class="player-shell">
     <video id="remote-video" autoplay playsinline controls></video>
     <audio id="remote-voice" autoplay></audio>
+    <div class="danmaku-layer" id="danmaku-layer"></div>
 
     <div class="pip-layer hidden" id="pip-layer">
       <div class="pip-slot pip-remote hidden">
@@ -35,10 +36,31 @@
     <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
     <button class="btn icon" id="mic-btn" title="开麦">🎤</button>
     <button class="btn icon hidden" id="pip-toggle" title="显示对方摄像头">👁</button>
+    <button class="btn icon" id="chat-toggle" title="聊天">💬</button>
     <button class="btn icon" id="camera-btn" title="摄像头">📷</button>
     <button class="btn icon" id="landscape" title="横屏播放">↻</button>
     <button class="btn icon" id="fullscreen" title="全屏">⛶</button>
   </div>
+
+  <section class="chat-panel hidden" id="chat-panel">
+    <header class="chat-head">
+      <span class="chat-title">聊天</span>
+      <label class="danmaku-toggle" title="开启后消息会飘过画面">
+        <input type="checkbox" id="danmaku-toggle" checked />
+        <span>弹幕</span>
+      </label>
+      <button class="pip-btn" id="chat-close" title="收起">×</button>
+    </header>
+    <div class="chat-list" id="chat-list">
+      <p class="chat-empty" id="chat-empty">还没有消息，说点什么吧</p>
+    </div>
+    <form class="chat-form" id="chat-form">
+      <button type="button" class="emoji-toggle" id="emoji-toggle" title="表情">😊</button>
+      <input type="text" id="chat-input" placeholder="说点什么…" maxlength="300" autocomplete="off" />
+      <button type="submit" class="btn small primary">发送</button>
+      <div class="emoji-panel hidden" id="emoji-panel"></div>
+    </form>
+  </section>
 
   <div class="overlay" id="overlay">
     <h2 id="overlay-title">准备进入</h2>

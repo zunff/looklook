@@ -1,0 +1,242 @@
+/**
+ * 打字聊天 + 表情 + 历史记录。
+ *
+ * 消息走的是既有的信令 WebSocket（服务端原样转发），所以不需要任何额外通道。
+ * 历史存在 localStorage，按房间号隔离，刷新页面也还在。
+ */
+
+export interface ChatMessage {
+  text: string;
+  mine: boolean;
+  at: number;
+}
+
+export interface ChatOptions {
+  roomId: string;
+  listEl: HTMLElement;
+  formEl: HTMLFormElement;
+  inputEl: HTMLInputElement;
+  emojiBtn: HTMLButtonElement;
+  emojiPanel: HTMLElement;
+  danmakuCheckbox: HTMLInputElement;
+  /** 空列表时显示的占位 */
+  emptyEl?: HTMLElement | null;
+  onSend: (text: string, useDanmaku: boolean) => void;
+}
+
+const MAX_LENGTH = 300;
+const MAX_HISTORY = 200;
+const STORAGE_PREFIX = 'looklook.chat.';
+
+const EMOJIS = [
+  '😂', '🤣', '😍', '🥰', '😘', '😎', '🤔', '😅', '😭', '😡',
+  '😱', '🥳', '😴', '🤤', '🙃', '😏', '👍', '👎', '👏', '🙏',
+  '💪', '🤝', '❤️', '💔', '🔥', '✨', '🎉', '🍿', '🍺', '☕',
+  '🎬', '📺', '💤', '🐶', '🐱', '🌸', '⭐', '🌈', '🎵', '✅',
+];
+
+/** 纯表情（没有文字和数字）就放大显示 */
+function isEmojiOnly(text: string): boolean {
+  if (!text) return false;
+  return !/[\p{L}\p{N}]/u.test(text);
+}
+
+function formatTime(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export class Chat {
+  private readonly opts: ChatOptions;
+  private messages: ChatMessage[] = [];
+  private stickToBottom = true;
+
+  constructor(opts: ChatOptions) {
+    this.opts = opts;
+    this.load();
+    this.render();
+    this.buildEmojiPanel();
+    this.bind();
+  }
+
+  get lastText(): string {
+    return this.messages[this.messages.length - 1]?.text ?? '';
+  }
+
+  /** 收到对端消息。对端可以被改造成恶意客户端，这里不信任任何字段 */
+  receive(text: string, at: number): void {
+    const safeText = String(text ?? '').slice(0, MAX_LENGTH);
+    if (!safeText) return;
+    const safeAt = Number.isFinite(at) ? at : Date.now();
+    this.push({ text: safeText, mine: false, at: safeAt });
+  }
+
+  focusInput(): void {
+    this.opts.inputEl.focus();
+  }
+
+  // -------------------------------------------------------------- 内部
+
+  private bind(): void {
+    this.opts.formEl.addEventListener('submit', (event) => {
+      event.preventDefault();
+      this.submit();
+    });
+
+    this.opts.emojiBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      this.opts.emojiPanel.classList.toggle('hidden');
+    });
+
+    // 点别处收起表情面板
+    document.addEventListener('click', (event) => {
+      if (this.opts.emojiPanel.classList.contains('hidden')) return;
+      const target = event.target as Node;
+      if (this.opts.emojiPanel.contains(target) || this.opts.emojiBtn.contains(target)) return;
+      this.opts.emojiPanel.classList.add('hidden');
+    });
+
+    // 用户往上翻的时候不要自动滚到底
+    this.opts.listEl.addEventListener('scroll', () => {
+      const el = this.opts.listEl;
+      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+      this.stickToBottom = distance < 60;
+    });
+  }
+
+  private submit(): void {
+    const text = this.opts.inputEl.value.trim().slice(0, MAX_LENGTH);
+    if (!text) return;
+
+    this.push({ text, mine: true, at: Date.now() });
+    this.opts.onSend(text, this.opts.danmakuCheckbox.checked);
+    this.opts.inputEl.value = '';
+    this.opts.emojiPanel.classList.add('hidden');
+  }
+
+  private push(message: ChatMessage): void {
+    this.messages.push(message);
+    if (this.messages.length > MAX_HISTORY) this.messages.splice(0, this.messages.length - MAX_HISTORY);
+    this.persist();
+    this.render();
+  }
+
+  private buildEmojiPanel(): void {
+    const panel = this.opts.emojiPanel;
+    panel.textContent = '';
+    for (const emoji of EMOJIS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'emoji-btn';
+      btn.textContent = emoji;
+      btn.addEventListener('click', () => {
+        const input = this.opts.inputEl;
+        input.value = (input.value + emoji).slice(0, MAX_LENGTH);
+        input.focus();
+      });
+      panel.appendChild(btn);
+    }
+  }
+
+  private render(): void {
+    const list = this.opts.listEl;
+    list.textContent = '';
+
+    if (this.messages.length === 0) {
+      if (this.opts.emptyEl) {
+        this.opts.emptyEl.classList.remove('hidden');
+        list.appendChild(this.opts.emptyEl);
+      }
+    } else {
+      this.opts.emptyEl?.classList.add('hidden');
+      for (const message of this.messages) {
+        list.appendChild(this.renderOne(message));
+      }
+    }
+
+    if (this.stickToBottom) list.scrollTop = list.scrollHeight;
+  }
+
+  private renderOne(message: ChatMessage): HTMLElement {
+    const row = document.createElement('div');
+    row.className = 'chat-msg' + (message.mine ? ' mine' : '');
+
+    const bubble = document.createElement('div');
+    // 全程用 textContent —— 聊天内容绝对不能拼 HTML
+    bubble.className = 'chat-bubble' + (isEmojiOnly(message.text) ? ' emoji-only' : '');
+    bubble.textContent = message.text;
+
+    const time = document.createElement('span');
+    time.className = 'chat-time';
+    time.textContent = formatTime(message.at);
+
+    row.appendChild(bubble);
+    row.appendChild(time);
+    return row;
+  }
+
+  private load(): void {
+    try {
+      const raw = localStorage.getItem(STORAGE_PREFIX + this.opts.roomId);
+      if (!raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        this.messages = parsed.filter(
+          (m): m is ChatMessage =>
+            typeof m === 'object' && m !== null && typeof (m as ChatMessage).text === 'string',
+        );
+      }
+    } catch {
+      /* 存的东西坏了就当没有 */
+    }
+  }
+
+  private persist(): void {
+    try {
+      localStorage.setItem(STORAGE_PREFIX + this.opts.roomId, JSON.stringify(this.messages));
+    } catch {
+      /* 隐私模式下写不进去，忽略 */
+    }
+  }
+}
+
+/** 弹幕：从右往左飘过画面 */
+export class Danmaku {
+  private readonly layer: HTMLElement;
+
+  constructor(layer: HTMLElement) {
+    this.layer = layer;
+  }
+
+  get enabled(): boolean {
+    return !this.layer.classList.contains('hidden');
+  }
+
+  setEnabled(on: boolean): void {
+    this.layer.classList.toggle('hidden', !on);
+  }
+
+  spawn(text: string, small = false): void {
+    if (!this.enabled) return;
+
+    const el = document.createElement('span');
+    el.className = 'danmaku' + (small ? ' small' : '');
+    el.textContent = text;
+
+    const lanes = Math.max(3, Math.floor(this.layer.clientHeight / 44));
+    const lane = Math.floor(Math.random() * lanes);
+    el.style.top = `${8 + lane * 44}px`;
+
+    // 长文本飘得快一点，避免同屏堆太多
+    const duration = Math.min(16000, 7000 + text.length * 220);
+    el.style.animationDuration = `${duration}ms`;
+
+    this.layer.appendChild(el);
+    el.addEventListener('animationend', () => el.remove());
+
+    // 防止极端情况下元素堆积
+    if (this.layer.childElementCount > 40) {
+      this.layer.firstElementChild?.remove();
+    }
+  }
+}

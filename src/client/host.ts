@@ -2,6 +2,7 @@
 
 import { AudioLevel } from './audio-level.js';
 import { Camera } from './camera.js';
+import { Chat, Danmaku } from './chat.js';
 import { makeDraggable } from './draggable.js';
 import { describeSilence, detectCaptureCapability, diagnoseCapture } from './capture-audio.js';
 import type { CaptureProblem } from './capture-audio.js';
@@ -34,6 +35,14 @@ const els = {
   pipLocal: must<HTMLVideoElement>('#pip-local'),
   pipRemote: must<HTMLVideoElement>('#pip-remote'),
   pipLayer: must('#pip-layer'),
+  chatList: must('#chat-list'),
+  chatForm: must<HTMLFormElement>('#chat-form'),
+  chatInput: must<HTMLInputElement>('#chat-input'),
+  chatEmpty: must('#chat-empty'),
+  emojiToggle: must<HTMLButtonElement>('#emoji-toggle'),
+  emojiPanel: must('#emoji-panel'),
+  danmakuToggle: must<HTMLInputElement>('#danmaku-toggle'),
+  danmakuLayer: must('#danmaku-layer'),
   pipFloat: must<HTMLButtonElement>('#pip-float'),
   pipRemoteClose: must<HTMLButtonElement>('#pip-remote-close'),
   pipToggle: must<HTMLButtonElement>('#pip-toggle'),
@@ -78,6 +87,34 @@ const state = {
   capability: detectCaptureCapability(),
 };
 
+// ---------------------------------------------------------------- 聊天
+
+let chat: Chat | null = null;
+let danmaku: Danmaku | null = null;
+
+function setupChat(): void {
+  if (chat || !state.roomId) return;
+
+  danmaku = new Danmaku(els.danmakuLayer);
+  danmaku.setEnabled(els.danmakuToggle.checked);
+  els.danmakuToggle.addEventListener('change', () => danmaku?.setEnabled(els.danmakuToggle.checked));
+
+  chat = new Chat({
+    roomId: state.roomId,
+    listEl: els.chatList,
+    formEl: els.chatForm,
+    inputEl: els.chatInput,
+    emojiBtn: els.emojiToggle,
+    emojiPanel: els.emojiPanel,
+    danmakuCheckbox: els.danmakuToggle,
+    emptyEl: els.chatEmpty,
+    onSend: (text, useDanmaku) => {
+      sendSignal({ type: 'chat', text, at: Date.now(), danmaku: useDanmaku });
+      if (useDanmaku) danmaku?.spawn(text);
+    },
+  });
+}
+
 // ---------------------------------------------------------------- 房间
 
 async function createRoom(): Promise<void> {
@@ -108,6 +145,7 @@ function applyRoom(room: { roomId: string; hostKey: string }): void {
   els.shareUrl.href = watchUrl;
   els.viewerPreview.textContent = watchUrl;
   els.startCapture.disabled = false;
+  setupChat();
 }
 
 async function copyLink(): Promise<void> {
@@ -665,6 +703,11 @@ function handleMessage(msg: AnyMessage): void {
 
     case 'camera-state':
       slotOf(els.pipRemote)?.classList.toggle('is-off', !msg.on);
+      break;
+
+    case 'chat':
+      chat?.receive(msg.text, msg.at);
+      if (msg.danmaku) danmaku?.spawn(String(msg.text ?? ''));
       break;
 
     case 'bye':

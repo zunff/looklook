@@ -2,6 +2,7 @@
 
 import { AudioLevel } from './audio-level.js';
 import { Camera } from './camera.js';
+import { Chat, Danmaku } from './chat.js';
 import { makeDraggable } from './draggable.js';
 import { Mic } from './mic.js';
 import { PeerLink } from './rtc.js';
@@ -29,6 +30,17 @@ const els = {
   pipLocal: must<HTMLVideoElement>('#pip-local'),
   pipRemote: must<HTMLVideoElement>('#pip-remote'),
   pipLayer: must('#pip-layer'),
+  chatPanel: must('#chat-panel'),
+  chatToggle: must<HTMLButtonElement>('#chat-toggle'),
+  chatClose: must<HTMLButtonElement>('#chat-close'),
+  chatList: must('#chat-list'),
+  chatForm: must<HTMLFormElement>('#chat-form'),
+  chatInput: must<HTMLInputElement>('#chat-input'),
+  chatEmpty: must('#chat-empty'),
+  emojiToggle: must<HTMLButtonElement>('#emoji-toggle'),
+  emojiPanel: must('#emoji-panel'),
+  danmakuToggle: must<HTMLInputElement>('#danmaku-toggle'),
+  danmakuLayer: must('#danmaku-layer'),
   pipFloat: must<HTMLButtonElement>('#pip-float'),
   pipRemoteClose: must<HTMLButtonElement>('#pip-remote-close'),
   pipToggle: must<HTMLButtonElement>('#pip-toggle'),
@@ -91,6 +103,34 @@ function showOverlay(title: string, text: string, options: OverlayOptions = {}):
 
 function hideOverlay(): void {
   els.overlay.classList.add('hidden');
+}
+
+// ---------------------------------------------------------------- 聊天
+
+let chat: Chat | null = null;
+let danmaku: Danmaku | null = null;
+
+function setupChat(): void {
+  if (chat || !roomId) return;
+
+  danmaku = new Danmaku(els.danmakuLayer);
+  danmaku.setEnabled(els.danmakuToggle.checked);
+  els.danmakuToggle.addEventListener('change', () => danmaku?.setEnabled(els.danmakuToggle.checked));
+
+  chat = new Chat({
+    roomId,
+    listEl: els.chatList,
+    formEl: els.chatForm,
+    inputEl: els.chatInput,
+    emojiBtn: els.emojiToggle,
+    emojiPanel: els.emojiPanel,
+    danmakuCheckbox: els.danmakuToggle,
+    emptyEl: els.chatEmpty,
+    onSend: (text, useDanmaku) => {
+      sendSignal({ type: 'chat', text, at: Date.now(), danmaku: useDanmaku });
+      if (useDanmaku) danmaku?.spawn(text);
+    },
+  });
 }
 
 // ---------------------------------------------------------------- 通道
@@ -456,6 +496,11 @@ function handleMessage(msg: AnyMessage): void {
       slotOf(els.pipRemote)?.classList.toggle('is-off', !msg.on);
       break;
 
+    case 'chat':
+      chat?.receive(msg.text, msg.at);
+      if (msg.danmaku) danmaku?.spawn(String(msg.text ?? ''));
+      break;
+
     case 'bye':
       if (!msg.channel || msg.channel === 'media') {
         closeLink('media');
@@ -537,6 +582,7 @@ async function loadIceServers(): Promise<void> {
 async function init(): Promise<void> {
   els.roomCode.textContent = roomId ?? '—';
   renderMicButton();
+  setupChat();
   await loadIceServers();
 
   if (!roomId) {
@@ -555,6 +601,12 @@ async function init(): Promise<void> {
     showOverlay('正在连接', '等待房主的画面', { showCode: false });
     connect();
   });
+
+  els.chatToggle.addEventListener('click', () => {
+    const nowHidden = els.chatPanel.classList.toggle('hidden');
+    if (!nowHidden) chat?.focusInput();
+  });
+  els.chatClose.addEventListener('click', () => els.chatPanel.classList.add('hidden'));
 
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());

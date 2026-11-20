@@ -61,6 +61,7 @@ export type SignalMessage =
   | { type: 'bye'; channel?: Channel }
   | { type: 'voice-state'; on: boolean }
   | { type: 'camera-state'; on: boolean }
+  | { type: 'chat'; text: string; at: number; danmaku?: boolean }
   | { type: 'ping'; t?: number };
 
 export type AnyMessage = ServerMessage | SignalMessage;
@@ -75,6 +76,7 @@ const SIGNAL_TYPES = new Set<SignalMessage['type']>([
   'bye',
   'voice-state',
   'camera-state',
+  'chat',
   'ping',
 ]);
 

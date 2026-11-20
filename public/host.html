@@ -81,6 +81,8 @@
       <div class="placeholder" id="preview-placeholder">还没有开始共享</div>
       <video id="local-video" muted autoplay playsinline></video>
 
+      <div class="danmaku-layer" id="danmaku-layer"></div>
+
       <div class="pip-layer hidden" id="pip-layer">
         <div class="pip-slot pip-remote hidden">
           <video id="pip-remote" autoplay playsinline></video>
@@ -118,6 +120,28 @@
         说明平台的 DRM 拦截了屏幕捕获。会员内容常见，免费内容一般不会。
         先试免费/预告内容确认链路是通的，再去判断是不是 DRM 的问题。
       </p>
+    </div>
+
+    <div class="card">
+      <h2>4 · 聊天</h2>
+      <section class="chat-panel embedded" id="chat-panel">
+        <header class="chat-head">
+          <span class="chat-title">消息</span>
+          <label class="danmaku-toggle" title="开启后消息会飘过画面">
+            <input type="checkbox" id="danmaku-toggle" checked />
+            <span>弹幕</span>
+          </label>
+        </header>
+        <div class="chat-list" id="chat-list">
+          <p class="chat-empty" id="chat-empty">还没有消息，说点什么吧</p>
+        </div>
+        <form class="chat-form" id="chat-form">
+          <button type="button" class="emoji-toggle" id="emoji-toggle" title="表情">😊</button>
+          <input type="text" id="chat-input" placeholder="说点什么…" maxlength="300" autocomplete="off" />
+          <button type="submit" class="btn small primary">发送</button>
+          <div class="emoji-panel hidden" id="emoji-panel"></div>
+        </form>
+      </section>
     </div>
 
     <div class="card">
