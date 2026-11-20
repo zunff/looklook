@@ -84,8 +84,31 @@ export class PeerLink {
     };
   }
 
-  addTrack(track: MediaStreamTrack, stream: MediaStream): void {
-    this.pc.addTrack(track, stream);
+  addTrack(track: MediaStreamTrack, stream: MediaStream): RTCRtpSender {
+    const sender = this.pc.addTrack(track, stream);
+    if (track.kind === 'video') void this.tuneVideoSender(sender);
+    return sender;
+  }
+
+  /**
+   * 默认的带宽自适应会在网络变差时同时降分辨率 —— 对影视内容很糟，
+   * 字幕会先糊掉。这里明确要求宁可掉帧也别掉分辨率，并把码率上限放开到 8Mbps。
+   */
+  private async tuneVideoSender(sender: RTCRtpSender): Promise<void> {
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+      const encoding = params.encodings[0];
+      if (encoding) {
+        encoding.maxBitrate = 8_000_000;
+        encoding.maxFramerate = 30;
+      }
+      params.degradationPreference = 'maintain-resolution';
+      await sender.setParameters(params);
+    } catch (err) {
+      // 有些浏览器在协商完成前不让改，不影响使用
+      console.warn(`[${this.channel}] 设置码率上限失败`, err);
+    }
   }
 
   /** 预留一个可收可发的音频槽位，之后用 replaceTrack 填麦克风，避免多出多余的 transceiver */
