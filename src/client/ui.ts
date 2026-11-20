@@ -40,11 +40,6 @@ export function isCoarsePointer(): boolean {
   return window.matchMedia('(pointer: coarse)').matches;
 }
 
-/** 屏幕共享只存在于桌面浏览器，手机上一律没有 getDisplayMedia */
-export function canCaptureScreen(): boolean {
-  return typeof navigator.mediaDevices?.getDisplayMedia === 'function';
-}
-
 export function canCaptureMic(): boolean {
   return typeof navigator.mediaDevices?.getUserMedia === 'function';
 }

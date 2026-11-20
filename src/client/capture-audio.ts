@@ -10,6 +10,77 @@
  * 所以这里不靠猜：直接读 displaySurface 和音频轨道数，给出具体原因。
  */
 
+export type BrowserKind = 'chromium' | 'safari' | 'firefox' | 'other';
+
+export interface CaptureCapability {
+  browser: BrowserKind;
+  canDisplayMedia: boolean;
+  /** 能不能拿到标签页音频。Safari / Firefox 一律不行 */
+  canTabAudio: boolean;
+  /** 有阻塞性问题时的标题和说明 */
+  blockTitle: string | null;
+  blockBody: string | null;
+}
+
+/**
+ * 「共享此窗口」这个词本身就说明问题：
+ *
+ * Safari 和 Firefox 的 getDisplayMedia 选择框只有「屏幕」和「窗口」两栏，
+ * 没有 Chrome 那种「Chrome 标签页」栏 —— 因为它们压根不支持标签页音频。
+ * 所以用户会看到「共享此窗口」，而且永远等不到「同时分享标签页音频」那个勾选框。
+ */
+export function detectCaptureCapability(): CaptureCapability {
+  const ua = navigator.userAgent;
+  const canDisplayMedia = typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+
+  const isChromium = /Chrome\/|Chromium\/|Edg\//.test(ua) && !/CriOS/.test(ua);
+  const isSafari = !isChromium && /Safari\//.test(ua);
+  const isFirefox = /Firefox\/|FxiOS/.test(ua);
+
+  const browser: BrowserKind = isChromium ? 'chromium' : isSafari ? 'safari' : isFirefox ? 'firefox' : 'other';
+
+  const base: CaptureCapability = {
+    browser,
+    canDisplayMedia,
+    canTabAudio: isChromium && canDisplayMedia,
+    blockTitle: null,
+    blockBody: null,
+  };
+
+  if (!canDisplayMedia) {
+    return {
+      ...base,
+      blockTitle: '这个浏览器不能共享屏幕',
+      blockBody:
+        '手机浏览器、以及部分旧版本浏览器没有 getDisplayMedia，无法采集屏幕。' +
+        '请用电脑上的 Chrome 或 Edge 当房主。',
+    };
+  }
+
+  if (isSafari) {
+    return {
+      ...base,
+      blockTitle: 'Safari 的屏幕共享拿不到声音',
+      blockBody:
+        'Safari 的选择框里只有「屏幕」和「窗口」，没有「标签页」这一栏 —— ' +
+        '因为它根本不支持标签页音频，所以你永远找不到「同时分享标签页音频」那个勾选框。' +
+        '换 Chrome 或 Edge 打开这个页面就好了。',
+    };
+  }
+
+  if (isFirefox) {
+    return {
+      ...base,
+      blockTitle: 'Firefox 的屏幕共享拿不到声音',
+      blockBody:
+        'Firefox 实现了 getDisplayMedia 但会静默忽略音频请求，不会报错，只是没有声音。' +
+        '换 Chrome 或 Edge 打开这个页面就好了。',
+    };
+  }
+
+  return base;
+}
+
 export type CaptureSurface = 'browser' | 'window' | 'monitor' | null;
 
 export type CaptureProblem = 'no-audio-track' | 'wrong-surface' | 'silent';

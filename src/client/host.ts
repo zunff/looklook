@@ -1,13 +1,13 @@
 /** 房主端：采集标签页 + 麦克风，两个通道各一条 PeerConnection */
 
 import { AudioLevel } from './audio-level.js';
-import { describeSilence, diagnoseCapture } from './capture-audio.js';
+import { describeSilence, detectCaptureCapability, diagnoseCapture } from './capture-audio.js';
 import type { CaptureProblem } from './capture-audio.js';
 import { Mic } from './mic.js';
 import { PeerLink } from './rtc.js';
 import type { PeerStats } from './rtc.js';
 import { Signaling } from './signaling.js';
-import { must, setPill, toast, formatBitrate, canCaptureScreen, canCaptureMic } from './ui.js';
+import { must, setPill, toast, formatBitrate, canCaptureMic } from './ui.js';
 import type { AnyMessage, Channel, IceServerConfig, SignalMessage } from '../shared/protocol.js';
 
 const STORAGE_KEY = 'looklook.host';
@@ -35,6 +35,8 @@ const els = {
   statLoss: must('#stat-loss'),
   viewerPreview: must('#viewer-preview'),
   unsupported: must('#capture-unsupported'),
+  unsupportedTitle: must('#capture-unsupported-title'),
+  unsupportedBody: must('#capture-unsupported-body'),
   sharedLevel: must('#shared-level'),
   sharedState: must('#shared-state'),
   audioWarning: must('#audio-warning'),
@@ -59,6 +61,8 @@ const state = {
   silentSince: 0,
   lastVideoTime: -1,
   lastVideoAt: 0,
+  captureBlocked: false,
+  capability: detectCaptureCapability(),
 };
 
 // ---------------------------------------------------------------- 房间
@@ -112,10 +116,12 @@ async function copyLink(): Promise<void> {
 
 const allowAnySurface = new URLSearchParams(location.search).get('capture') === 'any';
 
-const VIDEO_CONSTRAINTS: MediaTrackConstraints = {
+const VIDEO_CONSTRAINTS: MediaTrackConstraints & { displaySurface?: string } = {
   frameRate: { ideal: 30, max: 30 },
   width: { ideal: 1920 },
   height: { ideal: 1080 },
+  // 让选择器默认停在「Chrome 标签页」这一栏（只是预选，不限制可选范围）
+  displaySurface: 'browser',
 };
 
 const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
@@ -127,8 +133,8 @@ const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
 };
 
 async function startCapture(): Promise<void> {
-  if (!canCaptureScreen()) {
-    toast('当前浏览器不支持屏幕共享，请用桌面版 Chrome');
+  if (state.captureBlocked) {
+    toast(state.capability.blockTitle ?? '这个浏览器不能共享屏幕', 6000);
     return;
   }
 
@@ -141,11 +147,14 @@ async function startCapture(): Promise<void> {
       ...(allowAnySurface
         ? {}
         : {
-            preferCurrentTab: true,
-            selfBrowserSurface: 'include',
+            // ⚠️ 绝对不要用 preferCurrentTab: true。
+            // 它的语义是「强制锁定当前标签页」，Chrome 会跳过完整选择器、
+            // 只弹一个「允许查看此标签页」的一键框 —— 用户就永远选不到视频网站那个标签页了。
+            // 想引导用户选标签页，用 video.displaySurface = 'browser'。
+            selfBrowserSurface: 'exclude', // 顺便把房主端自己从列表里藏掉，免得误选
             surfaceSwitching: 'exclude',
             systemAudio: 'exclude',
-            monitorTypeSurfaces: 'exclude',
+            monitorTypeSurfaces: 'exclude', // 整个屏幕在 macOS 上本来也没声音
           }),
     } as DisplayMediaStreamOptions;
     stream = await navigator.mediaDevices.getDisplayMedia(constraints);
@@ -538,7 +547,12 @@ async function loadIceServers(): Promise<void> {
 async function init(): Promise<void> {
   await loadIceServers();
 
-  if (!canCaptureScreen()) {
+  // 浏览器能力问题要在动手之前讲清楚 —— 尤其是 Safari/Firefox 根本没有「标签页音频」
+  const capability = state.capability;
+  if (capability.blockTitle) {
+    state.captureBlocked = true;
+    els.unsupportedTitle.textContent = capability.blockTitle;
+    els.unsupportedBody.textContent = capability.blockBody ?? '';
     els.unsupported.classList.remove('hidden');
     els.startCapture.disabled = true;
   }
@@ -575,6 +589,9 @@ async function init(): Promise<void> {
   window.looklookDebug = () => ({
     roomId: state.roomId,
     peerOnline: state.peerOnline,
+    browser: state.capability.browser,
+    canTabAudio: state.capability.canTabAudio,
+    captureBlocked: state.captureBlocked,
     surface: state.stream?.getVideoTracks()[0]?.getSettings().displaySurface ?? null,
     audioTracks: state.stream?.getAudioTracks().length ?? 0,
     sharedLevel: state.sharedAudio?.sample() ?? 0,

@@ -21,9 +21,8 @@
     <p class="lead">先创建房间，再选择要共享的标签页。切走标签页不影响共享。</p>
 
     <div class="card danger hidden" id="capture-unsupported">
-      <h3>这台设备不能当房主</h3>
-      <p>手机浏览器没有 <code>getDisplayMedia</code>，无法共享屏幕。</p>
-      <p>请用电脑上的 Chrome 作为房主，手机只用来观看。</p>
+      <h3 id="capture-unsupported-title">这个浏览器不能当房主</h3>
+      <p id="capture-unsupported-body"></p>
     </div>
 
     <div class="card" id="room-card">

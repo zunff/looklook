@@ -129,6 +129,32 @@ voice 通道  房主 ◀──────── 麦克风 ──────▶
 
 ---
 
+## 浏览器要求（很重要）
+
+**房主端只能用 Chrome 或 Edge。** Safari 和 Firefox 的 `getDisplayMedia`
+根本不支持标签页音频 —— 它们的选择框里只有「屏幕」和「窗口」两栏，
+所以你永远找不到「同时分享标签页音频」那个勾选框。这不是配置问题，是浏览器能力问题。
+
+观众端无所谓，Safari / 手机浏览器都行（观众不采集任何东西）。
+
+应用会检测浏览器并直接给出提示，不会让你对着一个没有声音的画面猜半天。
+
+### 一个曾经踩过的坑
+
+```js
+// ❌ 千万别这么写
+getDisplayMedia({ preferCurrentTab: true })
+```
+
+`preferCurrentTab` 不是「引导用户去选标签页」，而是**强制锁定当前标签页**。
+加上它之后 Chrome 会跳过完整选择器，只弹一个「允许查看此标签页」的一键确认框 ——
+用户根本没有机会选中视频网站那个标签页。
+
+想引导用户选标签页，正确做法是 `video: { displaySurface: 'browser' }`（只是预选某一栏，
+不限制可选范围），再用 `selfBrowserSurface: 'exclude'` 把房主端自己从列表里藏掉。
+
+---
+
 ## 部署到服务器
 
 ```bash
@@ -187,21 +213,49 @@ look.example.com {
 
 ## TURN：跨网失败时的必需品
 
-WebRTC 直连成功率大约 **85%**。剩下的情况（双方都在运营商级 NAT 后面、企业网络、
-某些 4G/5G），必须先经过 TURN 服务器中继才能连通 —— 表现是「一直卡在连接中」。
+**作用**：WebRTC 默认让两端直连（打洞）。但对称 NAT、运营商级 NAT、企业防火墙、
+部分 4G/5G 网络下打不通，大约占 **15%** 的场景 —— 表现就是「一直卡在连接中」，
+双方都显示不出画面。这时需要一台公网服务器做**中继**：媒体流走
+`你 → TURN → 对方`，虽然多一跳、吃服务器带宽，但一定能通。
+
+只有这一个用户对的时候，TURN 平时用不上；但它就是那 15% 的保险。
+
+### 装（Ubuntu）
+
+Docker Hub 在国内机器上经常拉不动，直接用 apt：
 
 ```bash
-PUBLIC_IP=1.2.3.4 TURN_PASSWORD=换个强密码 docker compose up -d
+apt install -y coturn
+cp deploy/turnserver.conf.example /etc/turnserver.conf   # 改里面的 IP 和密码
+sed -i 's/^#\?TURNSERVER_ENABLED=.*/TURNSERVER_ENABLED=1/' /etc/default/coturn
+systemctl enable --now coturn
 ```
 
-开放端口：`3478/udp`、`3478/tcp`、`49160-49200/udp`。然后写进 `.env`：
+两个容易漏的点：
+
+1. **云服务器的公网 IP 通常不在网卡上**（网卡是 `172.x` 私网），
+   必须写 `external-ip=公网IP/私网IP`，否则 coturn 会对外发布一个连不到的地址。
+2. **必须放行安全组**。本机 `ufw` 关着也不代表能通 —— 云厂商的安全组是独立的一层：
+
+   | 端口 | 协议 | 用途 |
+   |---|---|---|
+   | 3478 | UDP + TCP | TURN 信令 |
+   | 49160-49200 | UDP | 中继端口段 |
+
+验证：本机 `turnutils_uclient -u looklook -w 密码 -p 3478 127.0.0.1` 能跑通只说明
+认证没问题；**能否从外网连通必须单独验**（发一个 STUN Binding 到公网 IP:3478，
+有响应才算通）。
+
+然后写进 `.env`：
 
 ```env
 ICE_SERVERS=[{"urls":["stun:stun.l.google.com:19302"]},{"urls":["turn:1.2.3.4:3478?transport=udp","turn:1.2.3.4:3478?transport=tcp"],"username":"looklook","credential":"换个强密码"}]
 ```
 
-TURN 中继会吃服务器带宽 —— 1080p 约 6 Mbps/人。不想自建的话，Cloudflare Calls
-和 LiveKit Cloud 都有免费额度，把它们的 TURN 凭据填进 `ICE_SERVERS` 即可。
+重启服务生效。TURN 中继会吃服务器带宽 —— 1080p 约 6 Mbps/个会话。
+
+不想自建的话，Cloudflare Calls 和 LiveKit Cloud 都有免费额度，把它们的 TURN
+凭据填进 `ICE_SERVERS` 即可。
 
 ---
 

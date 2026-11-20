@@ -1,0 +1,39 @@
+# coturn 配置模板（Ubuntu 22.04：apt install coturn）
+#
+# 部署位置：/etc/turnserver.conf
+# 启用：把 /etc/default/coturn 里的 TURNSERVER_ENABLED 改成 1
+#
+# 关键点一：云服务器的公网 IP 通常不在网卡上（网卡是 172.x 私网），
+#          所以必须用 external-ip 告诉 coturn 对外是哪个地址。
+# 关键点二：安全组/防火墙要放行下面这几个端口，否则外面连不上：
+#          3478/udp、3478/tcp、49160-49200/udp（中继端口段）
+
+listening-port=3478
+fingerprint
+lt-cred-mech
+realm=looklook
+server-name=looklook
+user=looklook:换成你的密码
+
+# 只在这块网卡上监听/中继，否则会用到 docker 网桥的地址
+listening-ip=改成网卡私网IP
+relay-ip=改成网卡私网IP
+
+# external-ip=公网IP/私网IP
+external-ip=1.2.3.4/172.17.0.1
+
+min-port=49160
+max-port=49200
+
+no-cli
+stale-nonce=600
+no-tls
+no-dtls
+no-multicast-peers
+
+# 别让它被当成开放中继往内网打
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
