@@ -62,19 +62,32 @@
     </div>
 
     <div class="card">
-      <h2>3 · 语音</h2>
+      <h2>3 · 语音与摄像头</h2>
       <div class="row">
         <button class="btn" id="mic-btn">🎤 开麦</button>
         <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <button class="btn" id="camera-btn">📷 开摄像头</button>
       </div>
       <p class="hint">
-        建议戴耳机。外放时浏览器会把播放中的声音当成回声消掉，对方会听不清你说话。
+        双方都可以单独开关自己的麦克风和摄像头。建议戴耳机 —— 外放时浏览器会把播放中的声音
+        当成回声消掉，对方会听不清你说话。
       </p>
     </div>
 
     <div class="preview" id="preview">
       <div class="placeholder" id="preview-placeholder">还没有开始共享</div>
       <video id="local-video" muted autoplay playsinline></video>
+
+      <div class="pip-layer hidden" id="pip-layer">
+        <div class="pip-slot pip-remote hidden">
+          <video id="pip-remote" autoplay playsinline></video>
+          <span class="pip-off">摄像头已关</span>
+        </div>
+        <div class="pip-slot pip-local hidden">
+          <video id="pip-local" autoplay playsinline muted></video>
+          <span class="pip-off">摄像头已关</span>
+        </div>
+      </div>
     </div>
 
     <div class="row audio-row">

@@ -15,7 +15,7 @@ export type Role = 'host' | 'viewer';
  * 拆开的理由：语音和画面互不干扰。语音重协商失败不该把画面搞黑，
  * 反过来也一样；而且麦克风是双向的，画面是单向的，混在一条连接里方向管理很别扭。
  */
-export type Channel = 'media' | 'voice';
+export type Channel = 'media' | 'voice' | 'camera';
 
 /** 结构上兼容 RTCIceServer，避免服务端为了一个类型引入 DOM lib */
 export interface IceServerConfig {
@@ -60,6 +60,7 @@ export type SignalMessage =
   | { type: 'renegotiate'; channel: Channel }
   | { type: 'bye'; channel?: Channel }
   | { type: 'voice-state'; on: boolean }
+  | { type: 'camera-state'; on: boolean }
   | { type: 'ping'; t?: number };
 
 export type AnyMessage = ServerMessage | SignalMessage;
@@ -73,6 +74,7 @@ const SIGNAL_TYPES = new Set<SignalMessage['type']>([
   'renegotiate',
   'bye',
   'voice-state',
+  'camera-state',
   'ping',
 ]);
 

@@ -23,6 +23,9 @@ export interface PeerLinkOptions {
   iceServers: IceServerConfig[];
   /** 冲突时让这一步。两侧必须一个 true 一个 false */
   polite: boolean;
+  /** 视频发送码率上限，默认 8Mbps（屏幕共享）；摄像头场景该压低 */
+  videoBitrate?: number;
+  videoFramerate?: number;
   send: (msg: SignalMessage) => void;
   onState?: (state: RTCPeerConnectionState) => void;
   onTrack?: (stream: MediaStream) => void;
@@ -100,8 +103,8 @@ export class PeerLink {
       if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
       const encoding = params.encodings[0];
       if (encoding) {
-        encoding.maxBitrate = 8_000_000;
-        encoding.maxFramerate = 30;
+        encoding.maxBitrate = this.opts.videoBitrate ?? 8_000_000;
+        encoding.maxFramerate = this.opts.videoFramerate ?? 30;
       }
       params.degradationPreference = 'maintain-resolution';
       await sender.setParameters(params);
@@ -114,6 +117,23 @@ export class PeerLink {
   /** 预留一个可收可发的音频槽位，之后用 replaceTrack 填麦克风，避免多出多余的 transceiver */
   reserveAudioSlot(): RTCRtpTransceiver {
     return this.pc.addTransceiver('audio', { direction: 'sendrecv' });
+  }
+
+  /**
+   * 「确保这条连接在发这个轨道」。
+   *
+   * 不能只看 getSenders().length —— 一条只收不发的 transceiver 同样会有 sender 对象，
+   * 在它上面 replaceTrack 不会真的把媒体发出去（方向没变）。所以要判断的是
+   * **有没有 sender 真的持有同类轨道**：没有就 addTrack（新增一条 m-line 并重协商），
+   * 有就 replaceTrack（不重协商，瞬时完成）。
+   */
+  sendTrack(track: MediaStreamTrack, stream: MediaStream): void {
+    const sender = this.pc.getSenders().find((s) => s.track && s.track.kind === track.kind);
+    if (sender) {
+      void sender.replaceTrack(track);
+      return;
+    }
+    this.addTrack(track, stream);
   }
 
   async handleMessage(msg: SignalMessage): Promise<void> {

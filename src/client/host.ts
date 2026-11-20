@@ -1,6 +1,7 @@
-/** 房主端：采集标签页 + 麦克风，两个通道各一条 PeerConnection */
+/** 房主端：标签页画面 / 麦克风 / 摄像头，每个通道一条独立 PeerConnection */
 
 import { AudioLevel } from './audio-level.js';
+import { Camera } from './camera.js';
 import { describeSilence, detectCaptureCapability, diagnoseCapture } from './capture-audio.js';
 import type { CaptureProblem } from './capture-audio.js';
 import { Mic } from './mic.js';
@@ -27,6 +28,10 @@ const els = {
   voicePill: must('#voice-pill'),
   micBtn: must<HTMLButtonElement>('#mic-btn'),
   micLevel: must('#mic-level'),
+  cameraBtn: must<HTMLButtonElement>('#camera-btn'),
+  pipLocal: must<HTMLVideoElement>('#pip-local'),
+  pipRemote: must<HTMLVideoElement>('#pip-remote'),
+  pipLayer: must('#pip-layer'),
   statState: must('#stat-state'),
   statBitrate: must('#stat-bitrate'),
   statRes: must('#stat-res'),
@@ -53,7 +58,9 @@ const state = {
   stream: null as MediaStream | null,
   mediaLink: null as PeerLink | null,
   voiceLink: null as PeerLink | null,
+  cameraLink: null as PeerLink | null,
   mic: new Mic(),
+  camera: new Camera(),
   peerOnline: false,
   levelLoop: 0,
   sharedAudio: null as AudioLevel | null,
@@ -220,11 +227,15 @@ function sendSignal(msg: SignalMessage): void {
 }
 
 function newLink(channel: Channel): PeerLink {
+  const isCamera = channel === 'camera';
   return new PeerLink({
     channel,
     iceServers: state.iceServers,
     // 观众侧是 polite，房主侧不是 —— 冲突时总让步给观众，避免两边互相回滚
     polite: false,
+    // 摄像头是画中画小窗，别让它抢走屏幕共享的码率
+    videoBitrate: isCamera ? 1_200_000 : 8_000_000,
+    videoFramerate: isCamera ? 24 : 30,
     send: sendSignal,
     onState: (s) => {
       if (channel === 'media') {
@@ -232,7 +243,9 @@ function newLink(channel: Channel): PeerLink {
         if (s === 'connected') setPill(els.peerPill, '对方已连接', 'ok');
         else if (s === 'failed') setPill(els.peerPill, '连接失败', 'bad');
         else if (s === 'disconnected') setPill(els.peerPill, '连接不稳定', 'warn');
-      } else {
+        return;
+      }
+      if (channel === 'voice') {
         if (s === 'connected') {
           setPill(els.voicePill, '语音已连接', 'ok');
           startUiLoop();
@@ -243,6 +256,9 @@ function newLink(channel: Channel): PeerLink {
     },
     onStats: (stats) => {
       if (channel === 'media') renderMediaStats(stats);
+    },
+    onTrack: (stream) => {
+      if (channel === 'camera') attachRemoteCamera(stream);
     },
   });
 }
@@ -271,14 +287,52 @@ function openVoiceLink(): void {
   else link.reserveAudioSlot();
 }
 
+/** 对端先发起的通道（比如对方先开麦/先开摄像头），按需建链路再应答 */
+function ensureLink(channel: Channel): PeerLink {
+  if (channel === 'voice') {
+    if (!state.voiceLink) state.voiceLink = newLink('voice');
+    return state.voiceLink;
+  }
+  if (channel === 'camera') {
+    if (!state.cameraLink) state.cameraLink = newLink('camera');
+    return state.cameraLink;
+  }
+  if (!state.mediaLink) state.mediaLink = newLink('media');
+  return state.mediaLink;
+}
+
+function openCameraLink(): void {
+  if (state.cameraLink) return;
+  const track = state.camera.videoTrack;
+  if (!track) return;
+  const link = newLink('camera');
+  state.cameraLink = link;
+  link.addTrack(track, new MediaStream([track]));
+}
+
 function closeLink(channel: Channel): void {
   if (channel === 'media') {
     state.mediaLink?.close();
     state.mediaLink = null;
-  } else {
+  } else if (channel === 'voice') {
     state.voiceLink?.close();
     state.voiceLink = null;
+  } else {
+    state.cameraLink?.close();
+    state.cameraLink = null;
+    els.pipRemote.srcObject = null;
+    slotOf(els.pipRemote)?.classList.add('hidden');
+    syncPipLayer();
   }
+}
+
+const slotOf = (el: Element): HTMLElement | null => el.closest('.pip-slot');
+
+function syncPipLayer(): void {
+  const anyVisible = [els.pipRemote, els.pipLocal].some(
+    (v) => !slotOf(v)?.classList.contains('hidden'),
+  );
+  els.pipLayer.classList.toggle('hidden', !anyVisible);
 }
 
 // ---------------------------------------------------------------- 麦克风
@@ -300,7 +354,7 @@ async function toggleMic(): Promise<void> {
   els.micBtn.disabled = true;
   try {
     const track = await state.mic.open();
-    await ensureVoiceLinkWith(track);
+    ensureVoiceLinkWith(track);
     sendSignal({ type: 'voice-state', on: true });
     renderMicButton();
     startUiLoop();
@@ -312,20 +366,9 @@ async function toggleMic(): Promise<void> {
   }
 }
 
-async function ensureVoiceLinkWith(track: MediaStreamTrack): Promise<void> {
-  if (!state.voiceLink) {
-    const link = newLink('voice');
-    state.voiceLink = link;
-    link.addTrack(track, new MediaStream([track]));
-    return;
-  }
-  // 已经协商过就只换轨道，不重新协商
-  const senders = state.voiceLink.pc.getSenders();
-  if (senders.length === 0) {
-    state.voiceLink.addTrack(track, new MediaStream([track]));
-  } else {
-    await senders[0]?.replaceTrack(track);
-  }
+function ensureVoiceLinkWith(track: MediaStreamTrack): void {
+  if (!state.voiceLink) state.voiceLink = newLink('voice');
+  state.voiceLink.sendTrack(track, new MediaStream([track]));
 }
 
 function renderMicButton(): void {
@@ -342,6 +385,69 @@ function renderMicButton(): void {
     els.micBtn.classList.add('on');
   }
   if (!open) setPill(els.voicePill, '语音未开启', '');
+}
+
+// ---------------------------------------------------------------- 摄像头
+
+async function toggleCamera(): Promise<void> {
+  if (typeof navigator.mediaDevices?.getUserMedia !== 'function') {
+    toast('当前浏览器不支持摄像头采集（需要 https）');
+    return;
+  }
+
+  // 已经开过就只切开关，不断流也不重协商
+  if (state.camera.isOpen) {
+    const next = !state.camera.enabled;
+    state.camera.setEnabled(next);
+    sendSignal({ type: 'camera-state', on: next });
+    renderCameraButton();
+    return;
+  }
+
+  els.cameraBtn.disabled = true;
+  try {
+    const track = await state.camera.open();
+    els.pipLocal.srcObject = new MediaStream([track]);
+    slotOf(els.pipLocal)?.classList.remove('hidden');
+    syncPipLayer();
+    void els.pipLocal.play().catch(() => {});
+
+    if (state.peerOnline) {
+      if (state.cameraLink) state.cameraLink.sendTrack(track, new MediaStream([track]));
+      else openCameraLink();
+    }
+    sendSignal({ type: 'camera-state', on: true });
+    renderCameraButton();
+  } catch (err) {
+    toast(`摄像头打开失败：${(err as Error).message}`);
+  } finally {
+    els.cameraBtn.disabled = false;
+  }
+}
+
+function renderCameraButton(): void {
+  if (!state.camera.isOpen) {
+    els.cameraBtn.textContent = '📷 开摄像头';
+    els.cameraBtn.classList.remove('on');
+    slotOf(els.pipLocal)?.classList.add('hidden');
+    syncPipLayer();
+    return;
+  }
+  slotOf(els.pipLocal)?.classList.toggle('is-off', !state.camera.enabled);
+  if (state.camera.enabled) {
+    els.cameraBtn.textContent = '📷 摄像头已开';
+    els.cameraBtn.classList.add('on');
+  } else {
+    els.cameraBtn.textContent = '📷 摄像头已关';
+    els.cameraBtn.classList.remove('on');
+  }
+}
+
+function attachRemoteCamera(stream: MediaStream): void {
+  els.pipRemote.srcObject = stream;
+  slotOf(els.pipRemote)?.classList.remove('hidden');
+  syncPipLayer();
+  void els.pipRemote.play().catch(() => {});
 }
 
 /** 采集刚建立时就能判断的硬问题（选错了共享对象 / 没勾音频框） */
@@ -473,43 +579,42 @@ function handleMessage(msg: AnyMessage): void {
       if (state.stream) openMediaLink();
       else toast('对方已进入房间，点「选择标签页并开始」');
       if (state.mic.isOpen) openVoiceLink();
+      if (state.camera.isOpen) openCameraLink();
       break;
 
     case 'viewer-offline':
       setPeerOnline(false);
       closeLink('media');
       closeLink('voice');
+      closeLink('camera');
       resetMediaStats();
       break;
 
     case 'offer': {
-      // 对端先发起的通道（比如对方先开麦），我们按需建链路再应答
-      if (msg.channel === 'voice' && !state.voiceLink) {
-        const link = newLink('voice');
-        state.voiceLink = link;
-        void link.handleMessage(msg);
-      } else {
-        const link = msg.channel === 'voice' ? state.voiceLink : state.mediaLink;
-        void link?.handleMessage(msg);
-      }
-      break;
-    }
-
-    case 'answer':
-    case 'ice': {
-      const link = msg.channel === 'voice' ? state.voiceLink : state.mediaLink;
+      // 对端先发起的通道（比如对方先开麦/先开摄像头），我们按需建链路再应答
+      const link = msg.channel === 'media' ? state.mediaLink : ensureLink(msg.channel);
       void link?.handleMessage(msg);
       break;
     }
 
+    case 'answer':
+    case 'ice':
     case 'renegotiate': {
-      const link = msg.channel === 'voice' ? state.voiceLink : state.mediaLink;
+      const link = msg.channel === 'voice'
+        ? state.voiceLink
+        : msg.channel === 'camera'
+          ? state.cameraLink
+          : state.mediaLink;
       void link?.handleMessage(msg);
       break;
     }
 
     case 'voice-state':
       setPill(els.voicePill, msg.on ? '对方正在说话' : '对方已静音', msg.on ? 'ok' : '');
+      break;
+
+    case 'camera-state':
+      slotOf(els.pipRemote)?.classList.toggle('is-off', !msg.on);
       break;
 
     case 'bye':
@@ -562,8 +667,10 @@ async function init(): Promise<void> {
   els.startCapture.addEventListener('click', () => void startCapture());
   els.stopCapture.addEventListener('click', () => stopCapture());
   els.micBtn.addEventListener('click', () => void toggleMic());
+  els.cameraBtn.addEventListener('click', () => void toggleCamera());
   els.audioWarningFix.addEventListener('click', () => void startCapture());
   renderMicButton();
+  renderCameraButton();
   startUiLoop();
 
   const saved = localStorage.getItem(STORAGE_KEY);
@@ -603,6 +710,14 @@ async function init(): Promise<void> {
         .length ?? 0,
     micOpen: state.mic.isOpen,
     micMuted: state.mic.muted,
+    camera: state.cameraLink?.pc.connectionState ?? null,
+    cameraOpen: state.camera.isOpen,
+    cameraEnabled: state.camera.enabled,
+    cameraLocalVideo: els.pipLocal.videoWidth,
+    cameraRemoteVideo: els.pipRemote.videoWidth,
+    cameraRecvVideo:
+      state.cameraLink?.pc.getReceivers().filter((r) => r.track?.kind === 'video' && r.track.readyState === 'live')
+        .length ?? 0,
   });
 }
 

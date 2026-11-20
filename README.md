@@ -120,6 +120,26 @@ voice 通道  房主 ◀──────── 麦克风 ──────▶
 
 ---
 
+## 摄像头
+
+双方都可以单独开关自己的摄像头，显在右下 / 左下角的画中画里（本地自拍做了镜像）。
+
+它同样是一条独立的 `RTCPeerConnection`（第三个通道），理由是：
+
+- 摄像头是**画中画小窗**，不该跟屏幕共享抢码率 —— 所以单独设了 `maxBitrate 1.2Mbps / 24fps`，
+  而屏幕共享是 8Mbps / 30fps
+- 开关摄像头只切 `track.enabled`，不重新协商：关掉时对端收到黑帧，配合 `camera-state`
+  消息显示「摄像头已关」占位
+- 摄像头关了不影响画面，画面断了也不影响摄像头
+
+一个踩过的坑：判断「这条连接是否已经在发某个轨道」不能只看 `pc.getSenders().length`。
+**一条只收不发的 transceiver 同样会有 sender 对象**，在它上面 `replaceTrack` 不会真的
+把媒体发出去（方向没变）。正确做法是看有没有 sender 真的持有同类轨道 —— 没有就
+`addTrack`（新增一条 m-line 并重协商），有才 `replaceTrack`（瞬时、不重协商）。
+封装在 `PeerLink.sendTrack()` 里。
+
+---
+
 ## 手机适配
 
 - 观众端全功能支持 iOS Safari / Android Chrome：全屏、麦克风、安全区（刘海/home 条）。
@@ -286,6 +306,7 @@ src/client/ui.ts         共用 UI 工具
 src/client/signaling.ts  带重连的 WebSocket 客户端
 src/client/rtc.ts        PeerLink：一条 PC = 一个通道，完美协商 + 统计
 src/client/mic.ts        麦克风采集
+src/client/camera.ts     摄像头采集（画中画，低码率）
 src/client/audio-level.ts 实时音量分析（电平条 + 静音检测共用）
 src/client/capture-audio.ts 采集音频诊断：区分「没轨道」/「选错共享对象」/「静音」
 src/client/host.ts       房主端
