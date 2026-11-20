@@ -421,7 +421,21 @@ input[type="text"]::placeholder { color: var(--muted-2); }
   background: #000;
 }
 
-#remote-voice { display: none; }
+/* 对端语音的播放载体。不要用 display:none —— 用「渲染但不可见」更稳，
+   也方便以后加音量条 */
+#remote-voice {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 横屏按钮只在触屏设备上有意义 */
+#landscape { display: none; }
+@media (pointer: coarse) {
+  #landscape { display: inline-flex; }
+}
 
 .float-bar {
   position: fixed;

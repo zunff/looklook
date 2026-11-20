@@ -1,5 +1,6 @@
 /** 观众端：接收画面 + 双向语音 + 双向摄像头 */
 
+import { AudioLevel } from './audio-level.js';
 import { Camera } from './camera.js';
 import { Mic } from './mic.js';
 import { PeerLink } from './rtc.js';
@@ -27,6 +28,7 @@ const els = {
   pipLocal: must<HTMLVideoElement>('#pip-local'),
   pipRemote: must<HTMLVideoElement>('#pip-remote'),
   pipLayer: must('#pip-layer'),
+  landscape: must<HTMLButtonElement>('#landscape'),
   fullscreen: must<HTMLButtonElement>('#fullscreen'),
 };
 
@@ -40,6 +42,7 @@ const state = {
   cameraLink: null as PeerLink | null,
   mic: new Mic(),
   camera: new Camera(),
+  remoteVoiceLevel: null as AudioLevel | null,
   started: false,
   hostOnline: false,
   levelLoop: 0,
@@ -113,6 +116,8 @@ function newLink(channel: Channel): PeerLink {
         void els.voice.play().catch(() => {
           /* 未获得手势授权时会被拦，等用户点一下 */
         });
+        state.remoteVoiceLevel?.dispose();
+        state.remoteVoiceLevel = new AudioLevel(stream);
       }
     },
     onState: (s) => {
@@ -149,6 +154,17 @@ function ensureLink(channel: Channel): PeerLink {
     state.mediaLink.startStats();
   }
   return state.mediaLink;
+}
+
+/** 房主离线时不要建链路 —— 早于对方在线发的 offer 会被服务端丢掉，之后不会补发 */
+function resyncOutbound(): void {
+  if (!state.hostOnline) return;
+
+  const micTrack = state.mic.audioTrack;
+  if (micTrack) ensureLink('voice').sendTrack(micTrack, new MediaStream([micTrack]));
+
+  const cameraTrack = state.camera.videoTrack;
+  if (cameraTrack) ensureLink('camera').sendTrack(cameraTrack, new MediaStream([cameraTrack]));
 }
 
 const slotOf = (el: Element): HTMLElement | null => el.closest('.pip-slot');
@@ -207,8 +223,8 @@ async function toggleMic(): Promise<void> {
 
   els.micBtn.disabled = true;
   try {
-    const track = await state.mic.open();
-    ensureLink('voice').sendTrack(track, new MediaStream([track]));
+    await state.mic.open();
+    resyncOutbound();
 
     sendSignal({ type: 'voice-state', on: true });
     renderMicButton();
@@ -260,7 +276,7 @@ async function toggleCamera(): Promise<void> {
     syncPipLayer();
     void els.pipLocal.play().catch(() => {});
 
-    ensureLink('camera').sendTrack(track, new MediaStream([track]));
+    resyncOutbound();
 
     sendSignal({ type: 'camera-state', on: true });
     renderCameraButton();
@@ -352,6 +368,7 @@ function handleMessage(msg: AnyMessage): void {
       if (state.hostOnline) {
         setStat('等待画面', 'warn');
         hideOverlay();
+        resyncOutbound();
       } else {
         showOverlay('房主还没开播', '房间存在，等房主开始共享后画面会自动出现', {
           showCode: false,
@@ -363,6 +380,7 @@ function handleMessage(msg: AnyMessage): void {
     case 'host-online':
       state.hostOnline = true;
       hideOverlay();
+      resyncOutbound();
       break;
 
     case 'host-offline':
@@ -439,6 +457,34 @@ async function toggleFullscreen(): Promise<void> {
   }
 }
 
+/**
+ * 横屏播放。两步：先全屏（横屏锁定只在全屏下被允许），再锁方向。
+ * iOS Safari 没有 screen.orientation.lock，只能提示用户手动转。
+ */
+async function enterLandscape(): Promise<void> {
+  try {
+    if (!document.fullscreenElement) {
+      const request = document.documentElement.requestFullscreen?.bind(document.documentElement);
+      if (request) await request();
+      else (els.video as HTMLVideoElement & { webkitEnterFullscreen?: () => void }).webkitEnterFullscreen?.();
+    }
+  } catch {
+    /* iOS 上元素全屏可能被拒，继续尝试锁方向 */
+  }
+
+  try {
+    const orientation = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> };
+    if (typeof orientation?.lock === 'function') {
+      await orientation.lock('landscape');
+      toast('已切到横屏，摇一下手机或按返回可解除', 4000);
+      return;
+    }
+    throw new Error('no orientation lock');
+  } catch {
+    toast('这个浏览器不能自动转横屏，请把手机横过来', 5000);
+  }
+}
+
 // ---------------------------------------------------------------- 启动
 
 async function loadIceServers(): Promise<void> {
@@ -475,6 +521,7 @@ async function init(): Promise<void> {
 
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
+  els.landscape.addEventListener('click', () => void enterLandscape());
   els.fullscreen.addEventListener('click', () => void toggleFullscreen());
   els.video.addEventListener('dblclick', () => void toggleFullscreen());
   els.video.addEventListener('playing', hideOverlay);
@@ -503,6 +550,8 @@ async function init(): Promise<void> {
     },
     micOpen: state.mic.isOpen,
     micMuted: state.mic.muted,
+    remoteVoicePaused: els.voice.paused,
+    remoteVoiceLevel: state.remoteVoiceLevel?.sample() ?? 0,
     camera: state.cameraLink?.pc.connectionState ?? null,
     cameraOpen: state.camera.isOpen,
     cameraEnabled: state.camera.enabled,

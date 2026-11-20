@@ -118,6 +118,18 @@ voice 通道  房主 ◀──────── 麦克风 ──────▶
   观众一侧是 `polite`，冲突时回滚自己、接受房主的 offer。
 - **建议双方戴耳机**。房主外放时，浏览器会把正在播放的声音当回声消掉，对方会听不清。
 
+### 两个踩过的坑
+
+1. **房主端也需要一个 `<audio>` 来播放对方的声音。** 一开始只在观众端放了
+   `<audio id="remote-voice">`，房主的 `onTrack` 什么也没做 —— 轨道收到了，
+   但没有播放载体，表现就是「我听不到对方说话」。
+2. **不能在对方上线之前发 offer。** 信令服务器只是往对端的 socket 转发，对端还没连上时
+   消息会被直接丢掉，而且**不会补发**。如果房主先开麦、对方后进房间，那个 offer
+   就永远消失了。所以所有出站轨道都要等 `peerOnline` 之后再 `resyncOutbound()`。
+
+顺带一提，`display: none` 的 `<audio>` 在 Chrome 里能播，但为了稳妥（也方便以后加音量条）
+这里用的是「渲染但不可见」的写法。
+
 ---
 
 ## 摄像头
@@ -142,7 +154,9 @@ voice 通道  房主 ◀──────── 麦克风 ──────▶
 
 ## 手机适配
 
-- 观众端全功能支持 iOS Safari / Android Chrome：全屏、麦克风、安全区（刘海/home 条）。
+- 观众端全功能支持 iOS Safari / Android Chrome：全屏、横屏、麦克风、摄像头、安全区（刘海/home 条）。
+- **横屏按钮**：先全屏（方向锁定只在全屏下被允许），再 `screen.orientation.lock('landscape')`。
+  Android Chrome 支持；**iOS Safari 没有这个 API**，会提示用户手动把手机横过来。
 - 触屏没有 hover，浮动工具栏强制常显，否则用户根本发现不了麦克风按钮。
 - iOS Safari 不支持 `documentElement.requestFullscreen`，退回 `video.webkitEnterFullscreen()`。
 - **房主端只能在桌面用**。手机浏览器没有 `getDisplayMedia`，页面会直接给出提示并禁用按钮。

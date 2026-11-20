@@ -23,6 +23,7 @@ const els = {
   stopCapture: must<HTMLButtonElement>('#stop-capture'),
   previewPlaceholder: must('#preview-placeholder'),
   localVideo: must<HTMLVideoElement>('#local-video'),
+  remoteVoice: must<HTMLAudioElement>('#remote-voice'),
   wsPill: must('#ws-pill'),
   peerPill: must('#peer-pill'),
   voicePill: must('#voice-pill'),
@@ -64,6 +65,7 @@ const state = {
   peerOnline: false,
   levelLoop: 0,
   sharedAudio: null as AudioLevel | null,
+  remoteVoiceLevel: null as AudioLevel | null,
   warning: null as CaptureProblem | null,
   silentSince: 0,
   lastVideoTime: -1,
@@ -259,8 +261,34 @@ function newLink(channel: Channel): PeerLink {
     },
     onTrack: (stream) => {
       if (channel === 'camera') attachRemoteCamera(stream);
+      else if (channel === 'voice') attachRemoteVoice(stream);
     },
   });
+}
+
+function attachRemoteVoice(stream: MediaStream): void {
+  els.remoteVoice.srcObject = stream;
+  void els.remoteVoice.play().catch(() => {
+    /* 没有手势授权时会被拦；页面已经点过按钮，正常不会发生 */
+  });
+  state.remoteVoiceLevel?.dispose();
+  state.remoteVoiceLevel = new AudioLevel(stream);
+}
+
+/**
+ * 把本地已经打开的麦克风/摄像头同步到对端。
+ *
+ * 必须在 peerOnline 之后才能建链路 —— 早于对方上线就发起 offer，
+ * 消息会被服务端直接丢掉（对端 socket 还不存在），之后不会自动补发。
+ */
+function resyncOutbound(): void {
+  if (!state.peerOnline) return;
+
+  const micTrack = state.mic.audioTrack;
+  if (micTrack) ensureLink('voice').sendTrack(micTrack, new MediaStream([micTrack]));
+
+  const cameraTrack = state.camera.videoTrack;
+  if (cameraTrack) ensureLink('camera').sendTrack(cameraTrack, new MediaStream([cameraTrack]));
 }
 
 function openMediaLink(): void {
@@ -277,16 +305,6 @@ function openMediaLink(): void {
   // addTrack 会触发 onnegotiationneeded，offer 自动发出去
 }
 
-function openVoiceLink(): void {
-  if (state.voiceLink) return;
-  const link = newLink('voice');
-  state.voiceLink = link;
-
-  const track = state.mic.audioTrack;
-  if (track) link.addTrack(track, new MediaStream([track]));
-  else link.reserveAudioSlot();
-}
-
 /** 对端先发起的通道（比如对方先开麦/先开摄像头），按需建链路再应答 */
 function ensureLink(channel: Channel): PeerLink {
   if (channel === 'voice') {
@@ -299,15 +317,6 @@ function ensureLink(channel: Channel): PeerLink {
   }
   if (!state.mediaLink) state.mediaLink = newLink('media');
   return state.mediaLink;
-}
-
-function openCameraLink(): void {
-  if (state.cameraLink) return;
-  const track = state.camera.videoTrack;
-  if (!track) return;
-  const link = newLink('camera');
-  state.cameraLink = link;
-  link.addTrack(track, new MediaStream([track]));
 }
 
 function closeLink(channel: Channel): void {
@@ -353,8 +362,8 @@ async function toggleMic(): Promise<void> {
 
   els.micBtn.disabled = true;
   try {
-    const track = await state.mic.open();
-    ensureVoiceLinkWith(track);
+    await state.mic.open();
+    resyncOutbound();
     sendSignal({ type: 'voice-state', on: true });
     renderMicButton();
     startUiLoop();
@@ -366,10 +375,6 @@ async function toggleMic(): Promise<void> {
   }
 }
 
-function ensureVoiceLinkWith(track: MediaStreamTrack): void {
-  if (!state.voiceLink) state.voiceLink = newLink('voice');
-  state.voiceLink.sendTrack(track, new MediaStream([track]));
-}
 
 function renderMicButton(): void {
   const open = state.mic.isOpen;
@@ -412,10 +417,7 @@ async function toggleCamera(): Promise<void> {
     syncPipLayer();
     void els.pipLocal.play().catch(() => {});
 
-    if (state.peerOnline) {
-      if (state.cameraLink) state.cameraLink.sendTrack(track, new MediaStream([track]));
-      else openCameraLink();
-    }
+    resyncOutbound();
     sendSignal({ type: 'camera-state', on: true });
     renderCameraButton();
   } catch (err) {
@@ -578,8 +580,7 @@ function handleMessage(msg: AnyMessage): void {
       setPeerOnline(true);
       if (state.stream) openMediaLink();
       else toast('对方已进入房间，点「选择标签页并开始」');
-      if (state.mic.isOpen) openVoiceLink();
-      if (state.camera.isOpen) openCameraLink();
+      resyncOutbound();
       break;
 
     case 'viewer-offline':
@@ -710,6 +711,8 @@ async function init(): Promise<void> {
         .length ?? 0,
     micOpen: state.mic.isOpen,
     micMuted: state.mic.muted,
+    remoteVoicePaused: els.remoteVoice.paused,
+    remoteVoiceLevel: state.remoteVoiceLevel?.sample() ?? 0,
     camera: state.cameraLink?.pc.connectionState ?? null,
     cameraOpen: state.camera.isOpen,
     cameraEnabled: state.camera.enabled,
