@@ -1,0 +1,31 @@
+[Unit]
+Description=looklook - 一对一私密同屏观看
+Documentation=file:///opt/looklook/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/looklook
+
+Environment=NODE_ENV=production
+Environment=PORT=8080
+# 只绑本机，公网只经 nginx 443 进来
+Environment=HOST=127.0.0.1
+# 如需 TURN，把 ICE_SERVERS 写进 /opt/looklook/.env（服务会自己加载）
+
+ExecStart=/usr/bin/node server/index.js
+Restart=always
+RestartSec=3
+
+# 内存很紧（1.6G），给个上限免得失控拖垮同机的 mysql
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

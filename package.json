@@ -1,0 +1,17 @@
+{
+  "name": "looklook",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "一对一私密低延迟同屏观看 —— 房主共享浏览器标签页，对方在自己的网页上看",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

@@ -1,0 +1,313 @@
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { join, extname, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes } from 'node:crypto';
+import { WebSocketServer } from 'ws';
+
+// ---------------------------------------------------------------- .env
+
+// 极简 .env 加载器，省掉 dotenv 依赖。已存在的真实环境变量优先。
+function loadEnv() {
+  const envPath = fileURLToPath(new URL('../.env', import.meta.url));
+  let raw;
+  try {
+    raw = readFileSync(envPath, 'utf8');
+  } catch {
+    return;
+  }
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) process.env[key] = value;
+  }
+}
+
+loadEnv();
+
+const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
+const PORT = Number(process.env.PORT || 8080);
+// 生产环境建议绑定 127.0.0.1，只让前置的 nginx 访问
+const HOST = process.env.HOST || '0.0.0.0';
+
+// 房间闲置多久后回收（毫秒）
+const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
+// WebSocket 心跳间隔
+const HEARTBEAT_MS = 30_000;
+
+// ---------------------------------------------------------------- ICE 配置
+
+function loadIceServers() {
+  const raw = process.env.ICE_SERVERS;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch (err) {
+      console.warn('[warn] ICE_SERVERS 不是合法 JSON，回退到默认 STUN:', err.message);
+    }
+  }
+  return [
+    { urls: ['stun:stun.l.google.com:19302'] },
+    { urls: ['stun:stun.qq.com:3478'] },
+  ];
+}
+
+const ICE_SERVERS = loadIceServers();
+
+// ---------------------------------------------------------------- 房间
+
+// 去掉容易看错的 0/1/i/l/o
+const ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';
+
+function newRoomId() {
+  const bytes = randomBytes(6);
+  let id = '';
+  for (const byte of bytes) id += ALPHABET[byte % ALPHABET.length];
+  return id;
+}
+
+const secret = (bytes = 24) => randomBytes(bytes).toString('base64url');
+
+/** @type {Map<string, {id:string, hostKey:string, host:any, viewer:any, createdAt:number, lastActive:number}>} */
+const rooms = new Map();
+
+function createRoom() {
+  let id = newRoomId();
+  while (rooms.has(id)) id = newRoomId();
+  const room = {
+    id,
+    hostKey: secret(),
+    host: null,
+    viewer: null,
+    createdAt: Date.now(),
+    lastActive: Date.now(),
+  };
+  rooms.set(id, room);
+  return room;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, room] of rooms) {
+    const idle = now - room.lastActive;
+    const empty = !room.host && !room.viewer;
+    if (idle > ROOM_TTL_MS || (empty && idle > 60 * 60 * 1000)) {
+      rooms.delete(id);
+    }
+  }
+}, 60_000).unref();
+
+// ---------------------------------------------------------------- 静态文件
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json',
+};
+
+async function sendFile(res, filePath) {
+  try {
+    const body = await readFile(filePath);
+    res.writeHead(200, {
+      'content-type': MIME[extname(filePath)] || 'application/octet-stream',
+      'cache-control': 'no-cache',
+      'x-content-type-options': 'nosniff',
+    });
+    res.end(body);
+  } catch {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('404 not found');
+  }
+}
+
+function json(res, status, payload) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(JSON.stringify(payload));
+}
+
+// ---------------------------------------------------------------- HTTP
+
+const server = createServer(async (req, res) => {
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    return json(res, 400, { error: 'bad request' });
+  }
+
+  let pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    return json(res, 400, { error: 'bad path' });
+  }
+
+  if (pathname === '/api/room' && req.method === 'POST') {
+    const room = createRoom();
+    console.log(`[room] created ${room.id}`);
+    return json(res, 200, { roomId: room.id, hostKey: room.hostKey });
+  }
+
+  if (pathname === '/api/ice') {
+    return json(res, 200, { iceServers: ICE_SERVERS });
+  }
+
+  if (pathname === '/reload-ice') {
+    // 改完 .env 重启更省事，这里只是给调试用
+    return json(res, 200, { iceServers: ICE_SERVERS });
+  }
+
+  if (pathname === '/' || pathname === '') {
+    return sendFile(res, join(PUBLIC_DIR, 'index.html'));
+  }
+  if (pathname === '/host') {
+    return sendFile(res, join(PUBLIC_DIR, 'host.html'));
+  }
+  if (pathname.startsWith('/w/') || pathname === '/watch') {
+    return sendFile(res, join(PUBLIC_DIR, 'watch.html'));
+  }
+
+  // join() 会消掉前导斜杠并规范化，天然挡住 ../ 穿越
+  return sendFile(res, join(PUBLIC_DIR, normalize(pathname)));
+});
+
+// ---------------------------------------------------------------- 信令
+
+const wss = new WebSocketServer({ server, path: '/signal' });
+
+const WS_OPEN = 1;
+
+function sendTo(socket, payload) {
+  if (socket && socket.readyState === WS_OPEN) {
+    socket.send(JSON.stringify(payload));
+  }
+}
+
+wss.on('connection', (ws, req) => {
+  const url = new URL(req.url, 'http://localhost');
+  const roomId = url.searchParams.get('room');
+  const role = url.searchParams.get('role');
+  const key = url.searchParams.get('key');
+
+  if (role !== 'host' && role !== 'viewer') {
+    ws.close(4000, 'bad role');
+    return;
+  }
+
+  const room = roomId ? rooms.get(roomId) : null;
+  if (!room) {
+    ws.close(4004, 'room not found');
+    return;
+  }
+  if (role === 'host' && key !== room.hostKey) {
+    ws.close(4003, 'bad host key');
+    return;
+  }
+
+  // 同一角色重复连接时踢掉旧的，避免幽灵会话
+  const previous = room[role];
+  if (previous && previous !== ws) {
+    try {
+      previous.close(4002, 'replaced');
+    } catch {}
+  }
+
+  room[role] = ws;
+  room.lastActive = Date.now();
+
+  const peerRole = role === 'host' ? 'viewer' : 'host';
+  const peer = () => room[peerRole];
+  const online = (socket) => !!socket && socket.readyState === WS_OPEN;
+
+  ws.isAlive = true;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
+  sendTo(ws, {
+    type: 'hello',
+    role,
+    roomId,
+    peerOnline: online(peer()),
+  });
+  sendTo(peer(), { type: role === 'host' ? 'host-online' : 'viewer-online' });
+
+  console.log(`[signal] ${role} joined ${roomId} (peer ${online(peer()) ? 'online' : 'offline'})`);
+
+  ws.on('message', (data) => {
+    room.lastActive = Date.now();
+    let msg;
+    try {
+      msg = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'ping') {
+      sendTo(ws, { type: 'pong', t: msg.t });
+      return;
+    }
+    sendTo(peer(), msg);
+  });
+
+  ws.on('close', () => {
+    if (room[role] === ws) {
+      room[role] = null;
+      room.lastActive = Date.now();
+      sendTo(peer(), { type: role === 'host' ? 'host-offline' : 'viewer-offline' });
+      console.log(`[signal] ${role} left ${roomId}`);
+    }
+  });
+
+  ws.on('error', () => {
+    try {
+      ws.close();
+    } catch {}
+  });
+});
+
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    try {
+      ws.ping();
+    } catch {}
+  }
+}, HEARTBEAT_MS).unref();
+
+// ---------------------------------------------------------------- 启动
+
+server.listen(PORT, HOST, () => {
+  const turn = ICE_SERVERS.some((s) => String(s.urls ?? '').includes('turn:'));
+  console.log('');
+  console.log(`  looklook 已启动  (${HOST}:${PORT})`);
+  console.log(`  → 房主端  http://localhost:${PORT}/host`);
+  console.log(`  → 观众端  http://localhost:${PORT}/w/<房间码>`);
+  console.log(`  → ICE    ${ICE_SERVERS.length} 个服务器${turn ? '（含 TURN）' : '（仅 STUN，跨网失败率会偏高）'}`);
+  console.log('');
+});

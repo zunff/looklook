@@ -1,0 +1,30 @@
+# 自建 TURN 中继。WebRTC 点对点直连大约 85% 能打通，
+# 剩下的（运营商 NAT 严格、跨网、某些企业网络）必须靠 TURN。
+#
+# 用法：
+#   cp turnserver.conf.example turnserver.conf  # 按需改
+#   PUBLIC_IP=你的服务器公网IP docker compose up -d
+#
+# 然后把这个 TURN 地址填进 .env 的 ICE_SERVERS（见 .env.example）
+
+services:
+  coturn:
+    image: coturn/coturn:4.6.2
+    container_name: looklook-turn
+    restart: unless-stopped
+    # host 网络是必须的：TURN 要占一大段 UDP 端口做中继
+    network_mode: host
+    command: >
+      --listening-port=3478
+      --fingerprint
+      --lt-cred-mech
+      --user=looklook:${TURN_PASSWORD:-change-me-please}
+      --realm=looklook
+      --server-name=looklook
+      --min-port=49160
+      --max-port=49200
+      --external-ip=${PUBLIC_IP:-}
+      --no-cli
+      --no-tlsv1
+      --no-tlsv1_1
+      --stale-nonce=600

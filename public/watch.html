@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>观看 · looklook</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="player-shell">
+    <video id="remote-video" autoplay playsinline controls></video>
+  </div>
+
+  <div class="float-bar" id="float-bar" style="display:none;">
+    <span class="pill" id="stat-pill">—</span>
+    <button class="btn" id="fullscreen">全屏</button>
+  </div>
+
+  <div class="overlay" id="overlay">
+    <h2 id="overlay-title">准备进入</h2>
+    <p id="overlay-text">房间码 <span class="mono" id="room-code">—</span></p>
+    <button class="btn primary big" id="enter">进入观看</button>
+    <p id="overlay-hint" style="font-size: 13px;">
+      浏览器要求先有一次点击才允许带声音播放，所以多了这一步。
+    </p>
+  </div>
+
+  <script type="module" src="/watch.js"></script>
+</body>
+</html>

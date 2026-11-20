@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>looklook · 一起看</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="wrap">
+    <h1>looklook</h1>
+    <p class="lead">
+      房主在自己电脑上播放，画面和声音通过 WebRTC 点对点直连到对方浏览器。
+      对方只需要打开这个网站的链接，不用登录任何视频平台。
+    </p>
+
+    <div class="card">
+      <h2>我是房主</h2>
+      <p>由你在本机播放视频并共享那个标签页。</p>
+      <div class="row">
+        <a class="btn primary big" href="/host">开始共享 →</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>我是观众</h2>
+      <p>输入房主发给你的房间码，或者直接点开那个链接。</p>
+      <form class="row" id="join-form">
+        <input type="text" id="code" placeholder="房间码，例如 k7q4zp" autocomplete="off" spellcheck="false" maxlength="12" />
+        <button class="btn big" type="submit">进入 →</button>
+      </form>
+    </div>
+
+    <div class="card warn">
+      <h3>动手前先做这一步</h3>
+      <p>
+        用你的会员账号在 Chrome 里播一段正片，按 <code>⌘⇧4</code> 截图，
+        看视频区域是<b>有画面</b>还是<b>一片黑</b>。
+      </p>
+      <p>
+        如果是黑的，说明平台的 DRM 禁止了截录屏，这套方案采集不到画面 ——
+        共享时会看到黑屏。这个坑必须在开始前验证。
+      </p>
+    </div>
+  </div>
+
+  <script>
+    document.getElementById('join-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const code = document.getElementById('code').value.trim().toLowerCase();
+      if (!code) return;
+      location.href = '/w/' + encodeURIComponent(code);
+    });
+  </script>
+</body>
+</html>
