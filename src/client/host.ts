@@ -1,5 +1,8 @@
 /** 房主端：采集标签页 + 麦克风，两个通道各一条 PeerConnection */
 
+import { AudioLevel } from './audio-level.js';
+import { describeSilence, diagnoseCapture } from './capture-audio.js';
+import type { CaptureProblem } from './capture-audio.js';
 import { Mic } from './mic.js';
 import { PeerLink } from './rtc.js';
 import type { PeerStats } from './rtc.js';
@@ -32,6 +35,12 @@ const els = {
   statLoss: must('#stat-loss'),
   viewerPreview: must('#viewer-preview'),
   unsupported: must('#capture-unsupported'),
+  sharedLevel: must('#shared-level'),
+  sharedState: must('#shared-state'),
+  audioWarning: must('#audio-warning'),
+  audioWarningTitle: must('#audio-warning-title'),
+  audioWarningBody: must('#audio-warning-body'),
+  audioWarningFix: must<HTMLButtonElement>('#audio-warning-fix'),
 };
 
 const state = {
@@ -45,6 +54,11 @@ const state = {
   mic: new Mic(),
   peerOnline: false,
   levelLoop: 0,
+  sharedAudio: null as AudioLevel | null,
+  warning: null as CaptureProblem | null,
+  silentSince: 0,
+  lastVideoTime: -1,
+  lastVideoAt: 0,
 };
 
 // ---------------------------------------------------------------- 房间
@@ -157,9 +171,11 @@ async function startCapture(): Promise<void> {
     toast('没有拿到视频轨道');
   }
 
-  if (stream.getAudioTracks().length === 0) {
-    toast('注意：没有采集到音频。重新选择时请勾选「同时分享标签页音频」', 6000);
-  }
+  // 这一步是整个应用最容易翻车的地方：看不到声音的原因可能完全不是代码问题
+  state.sharedAudio?.dispose();
+  state.sharedAudio = new AudioLevel(stream);
+  state.silentSince = 0;
+  applyCaptureDiagnosis(stream);
 
   if (state.peerOnline) openMediaLink();
 }
@@ -174,6 +190,14 @@ function stopCapture(reason = '已停止共享'): void {
   els.stopCapture.disabled = true;
   els.startCapture.disabled = false;
   els.startCapture.textContent = '选择标签页并开始';
+
+  state.sharedAudio?.dispose();
+  state.sharedAudio = null;
+  state.silentSince = 0;
+  state.lastVideoTime = -1;
+  clearAudioWarning();
+  els.sharedState.textContent = '—';
+  els.sharedLevel.style.setProperty('--level', '0');
 
   closeLink('media');
   resetMediaStats();
@@ -202,7 +226,7 @@ function newLink(channel: Channel): PeerLink {
       } else {
         if (s === 'connected') {
           setPill(els.voicePill, '语音已连接', 'ok');
-          ensureLevelLoop();
+          startUiLoop();
         } else if (s === 'failed') {
           setPill(els.voicePill, '语音连接失败', 'bad');
         }
@@ -270,7 +294,7 @@ async function toggleMic(): Promise<void> {
     await ensureVoiceLinkWith(track);
     sendSignal({ type: 'voice-state', on: true });
     renderMicButton();
-    ensureLevelLoop();
+    startUiLoop();
     toast('已开麦 —— 建议戴耳机，否则会听到回声');
   } catch (err) {
     toast(`麦克风打开失败：${(err as Error).message}`);
@@ -311,14 +335,82 @@ function renderMicButton(): void {
   if (!open) setPill(els.voicePill, '语音未开启', '');
 }
 
-function ensureLevelLoop(): void {
+/** 采集刚建立时就能判断的硬问题（选错了共享对象 / 没勾音频框） */
+function applyCaptureDiagnosis(stream: MediaStream): void {
+  const diagnosis = diagnoseCapture(stream);
+
+  if (diagnosis.problem === 'wrong-surface' || diagnosis.problem === 'no-audio-track') {
+    showAudioWarning(diagnosis.problem, diagnosis.title, diagnosis.body);
+    els.sharedState.textContent = diagnosis.surface === 'window' || diagnosis.surface === 'monitor'
+      ? '共享对象不对，没有声音'
+      : '没有音频轨道';
+    toast(diagnosis.title, 8000);
+    return;
+  }
+
+  clearAudioWarning();
+  els.sharedState.textContent = diagnosis.hasAudioTrack ? '有音频轨道' : '无音频';
+}
+
+/** 画面在走、但音频一直是数字静音 —— 这时候才怀疑到静音标签页之类的问题 */
+const SILENCE_THRESHOLD = 0.01;
+const SILENCE_MS = 15_000;
+
+function startUiLoop(): void {
   if (state.levelLoop) return;
+
   const tick = (): void => {
     state.levelLoop = requestAnimationFrame(tick);
-    const level = state.mic.isOpen && !state.mic.muted ? state.mic.sampleLevel() : 0;
-    els.micLevel.style.setProperty('--level', level.toFixed(3));
+
+    const micLevel = state.mic.isOpen && !state.mic.muted ? state.mic.sampleLevel() : 0;
+    els.micLevel.style.setProperty('--level', micLevel.toFixed(3));
+
+    const shared = state.sharedAudio?.sample() ?? 0;
+    els.sharedLevel.style.setProperty('--level', shared.toFixed(3));
+
+    if (!state.stream || !state.sharedAudio) return;
+
+    // 采集流本身在走（currentTime 在推进）才算“画面在播”
+    const current = els.localVideo.currentTime;
+    const live = current > 0 && current !== state.lastVideoTime;
+    state.lastVideoTime = current;
+
+    const hardProblem = state.warning === 'wrong-surface' || state.warning === 'no-audio-track';
+    if (hardProblem || !live) return;
+
+    if (shared < SILENCE_THRESHOLD) {
+      if (!state.silentSince) state.silentSince = performance.now();
+      else if (performance.now() - state.silentSince > SILENCE_MS) {
+        if (state.warning !== 'silent') {
+          const { title, body } = describeSilence();
+          showAudioWarning('silent', title, body);
+          els.sharedState.textContent = '画面在播，但一直没有声音';
+        }
+      }
+    } else {
+      state.silentSince = 0;
+      if (state.warning === 'silent') {
+        clearAudioWarning();
+        els.sharedState.textContent = '有声音 ✓';
+      } else if (!state.warning) {
+        els.sharedState.textContent = '有声音 ✓';
+      }
+    }
   };
+
   state.levelLoop = requestAnimationFrame(tick);
+}
+
+function showAudioWarning(problem: CaptureProblem, title: string, body: string): void {
+  state.warning = problem;
+  els.audioWarningTitle.textContent = title;
+  els.audioWarningBody.textContent = body;
+  els.audioWarning.classList.remove('hidden');
+}
+
+function clearAudioWarning(): void {
+  state.warning = null;
+  els.audioWarning.classList.add('hidden');
 }
 
 // ---------------------------------------------------------------- 统计
@@ -456,7 +548,9 @@ async function init(): Promise<void> {
   els.startCapture.addEventListener('click', () => void startCapture());
   els.stopCapture.addEventListener('click', () => stopCapture());
   els.micBtn.addEventListener('click', () => void toggleMic());
+  els.audioWarningFix.addEventListener('click', () => void startCapture());
   renderMicButton();
+  startUiLoop();
 
   const saved = localStorage.getItem(STORAGE_KEY);
   if (saved) {
@@ -481,6 +575,10 @@ async function init(): Promise<void> {
   window.looklookDebug = () => ({
     roomId: state.roomId,
     peerOnline: state.peerOnline,
+    surface: state.stream?.getVideoTracks()[0]?.getSettings().displaySurface ?? null,
+    audioTracks: state.stream?.getAudioTracks().length ?? 0,
+    sharedLevel: state.sharedAudio?.sample() ?? 0,
+    warning: state.warning,
     media: state.mediaLink?.pc.connectionState ?? null,
     voice: state.voiceLink?.pc.connectionState ?? null,
     voiceRecvAudio:

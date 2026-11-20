@@ -255,6 +255,31 @@ input[type="text"]:focus { border-color: var(--accent); }
 .mic-meter i:nth-child(4) { height: calc(4px + var(--level, 0) * 10px); }
 .mic-meter i:nth-child(5) { height: calc(4px + var(--level, 0) * 6px); }
 
+/* -------- 共享音频状态 -------- */
+
+.audio-row {
+  gap: 12px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.audio-label {
+  font-size: 12px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  flex-shrink: 0;
+}
+
+.audio-state {
+  font-size: 13px;
+  color: var(--muted);
+  margin-left: auto;
+}
+
 /* -------- 统计 -------- */
 
 .stats {

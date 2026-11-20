@@ -49,6 +49,17 @@
         在弹出的选择框里选你要播的那个 <b>浏览器标签页</b>，
         并务必勾选左下角的 <b>「同时分享标签页音频」</b> —— 否则对方听不到声音。
       </p>
+      <p class="hint">
+        ⚠️ 共享<b>窗口</b>或<b>整个屏幕</b>在 macOS 上拿不到网页声音，必须选标签页。
+      </p>
+    </div>
+
+    <div class="card danger hidden" id="audio-warning">
+      <h3 id="audio-warning-title"></h3>
+      <p id="audio-warning-body"></p>
+      <div class="row" style="margin-top: 12px;">
+        <button class="btn small" id="audio-warning-fix">重新选择标签页</button>
+      </div>
     </div>
 
     <div class="card">
@@ -65,6 +76,12 @@
     <div class="preview" id="preview">
       <div class="placeholder" id="preview-placeholder">还没有开始共享</div>
       <video id="local-video" muted autoplay playsinline></video>
+    </div>
+
+    <div class="row audio-row">
+      <span class="audio-label">共享音量</span>
+      <span class="mic-meter" id="shared-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+      <span class="audio-state" id="shared-state">—</span>
     </div>
 
     <div class="stats">

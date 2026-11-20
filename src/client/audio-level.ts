@@ -1,0 +1,61 @@
+/**
+ * 从一个 MediaStream 上取实时音量（0..1），用来驱动电平条和静音检测。
+ *
+ * 注意：AnalyserNode 只接 analyser，千万不要连到 destination，
+ * 否则本机会听到自己的回声。
+ */
+export class AudioLevel {
+  private ctx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
+  private buffer: Uint8Array<ArrayBuffer> | null = null;
+
+  constructor(stream: MediaStream | null) {
+    if (!stream) return;
+    try {
+      const ctx = new AudioContext();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+
+      this.ctx = ctx;
+      this.analyser = analyser;
+      this.buffer = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+      void ctx.resume();
+    } catch {
+      // 没有 AudioContext 不影响主流程，只是没有电平条
+      this.ctx = null;
+      this.analyser = null;
+      this.buffer = null;
+    }
+  }
+
+  get available(): boolean {
+    return this.analyser !== null;
+  }
+
+  sample(): number {
+    const analyser = this.analyser;
+    const buffer = this.buffer;
+    if (!analyser || !buffer) return 0;
+
+    analyser.getByteTimeDomainData(buffer);
+
+    let sum = 0;
+    for (let i = 0; i < buffer.length; i += 1) {
+      const v = (buffer[i] ?? 128) - 128;
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / buffer.length) / 128;
+    // 开平方让小声的部分也能看见
+    return Math.min(1, Math.sqrt(rms) * 2.2);
+  }
+
+  dispose(): void {
+    const ctx = this.ctx;
+    this.analyser = null;
+    this.buffer = null;
+    this.ctx = null;
+    if (ctx) void ctx.close().catch(() => {});
+  }
+}

@@ -398,6 +398,7 @@ async function init(): Promise<void> {
     roomId,
     hostOnline: state.hostOnline,
     media: state.mediaLink?.pc.connectionState ?? null,
+    mediaAudio: els.video.srcObject instanceof MediaStream ? els.video.srcObject.getAudioTracks().length : 0,
     voice: state.voiceLink?.pc.connectionState ?? null,
     voiceRecvAudio:
       state.voiceLink?.pc.getReceivers().filter((r) => r.track?.kind === 'audio' && r.track.readyState === 'live')
