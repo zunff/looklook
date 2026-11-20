@@ -46,14 +46,14 @@ rsh() { ssh "${SSH_OPTS[@]}" "$REMOTE" "$@"; }
 # ---------------------------------------------------------------- 检查
 
 log "检查 SSH 连通性：$REMOTE"
-rsh true || die "无法连接 $REMOTE。先跑：ssh-copy-id $REMOTE"
+rsh true || die "无法连接 ${REMOTE}。先跑：ssh-copy-id ${REMOTE}"
 ok "SSH 正常"
 
 if [ "$BOOTSTRAP" = 1 ]; then
   log "首次部署：准备工作"
 
   rsh "command -v node >/dev/null 2>&1 && node -v" || {
-    log "安装 Node $NODE_MAJOR（NodeSource）"
+    log "安装 Node ${NODE_MAJOR}（NodeSource）"
     rsh "bash -c '
       set -e
       curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x -o /tmp/ns.sh
@@ -145,7 +145,7 @@ fi
 
 # ---------------------------------------------------------------- 依赖
 
-log "安装依赖（$NPM_REGISTRY）"
+log "安装依赖（${NPM_REGISTRY}）"
 rsh "cd $REMOTE_DIR && npm install --omit=dev --no-audit --no-fund --registry=$NPM_REGISTRY 2>&1 | tail -3"
 ok "依赖就绪"
 

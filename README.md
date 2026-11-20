@@ -52,6 +52,35 @@ npm start
 
 ---
 
+## 部署到服务器
+
+```bash
+# 首次（装 node、配 nginx、配 systemd）
+DEPLOY_HOST=root@1.2.3.4 ./deploy/deploy.sh --bootstrap
+
+# 以后每次改完代码
+DEPLOY_HOST=root@1.2.3.4 ./deploy/deploy.sh
+```
+
+部署脚本做的事：rsync 同步 → `npm install` → 写 systemd unit → 重启 → 健康检查。
+幂等，可以反复跑；`--dry-run` 只打印会同步什么。
+
+线上形态：
+
+```
+公网 443 (nginx + Let's Encrypt)
+        └── 反代 → 127.0.0.1:8080 (node, systemd 托管)
+```
+
+- Node 只绑 `127.0.0.1`，公网只能经 nginx 进来（安全组不用额外放行 8080）
+- nginx 里为 `/signal` 透传 `Upgrade`，并把 `proxy_read_timeout` 拉到 1 小时，
+  否则信令连接会被 nginx 60 秒掐断
+- systemd unit 里 `MemoryMax=256M`，防止它拖垮同机的 mysql
+
+改完 nginx 配置记得 `nginx -t && systemctl reload nginx`。
+
+---
+
 ## 让对方能访问到
 
 `getDisplayMedia` 和 WebSocket 都需要**安全上下文**：`localhost` 例外，
