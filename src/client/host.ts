@@ -551,6 +551,12 @@ function renderMediaStats(stats: PeerStats): void {
 function connectSignaling(): void {
   if (!state.roomId || !state.hostKey) return;
 
+  // 重新建房/换房间时必须先断旧连接，否则旧 socket 会一直挂着
+  state.signaling?.close();
+  closeLink('media');
+  closeLink('voice');
+  closeLink('camera');
+
   state.signaling = new Signaling({
     roomId: state.roomId,
     role: 'host',
