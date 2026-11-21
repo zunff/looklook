@@ -1,6 +1,7 @@
 import {
   Info,
   Maximize2,
+  MonitorPlay,
   MessageCircle,
   Mic,
   MicOff,
@@ -351,8 +352,34 @@ export function WatchApp() {
         onDoubleClick={() => void toggleFullscreen()}
         onPlaying={() => session.hideOverlay()}
         style={brightness < 0.995 ? { filter: `brightness(${brightness})` } : undefined}
-        className="block size-full touch-none bg-black object-contain"
+        className={cn(
+          'block size-full touch-none bg-black object-contain',
+          // 没画面的时候别留一块黑框，交给下面的占位卡片
+          !state.hasMedia && 'opacity-0',
+        )}
       />
+
+      {/* 等对方开始共享时的占位：不给一块纯黑的空框 */}
+      {!state.hasMedia && !state.overlay ? (
+        <div
+          role="status"
+          className="absolute inset-0 z-[3] flex flex-col items-center justify-center gap-2 px-8 text-center"
+          onClick={onVideoClick}
+        >
+          <span className="grid size-12 place-items-center rounded-pill border border-border-2 bg-surface-2/70 text-muted-2">
+            <MonitorPlay className="size-5" />
+          </span>
+          <p className="m-0 mt-1.5 text-[15px] text-ink/85">对方还没开始共享</p>
+          <p className="m-0 max-w-[300px] text-[12.5px] leading-relaxed text-muted-2">
+            等对方点「共享标签页」，画面和声音会自动过来。
+          </p>
+          {state.roomId ? (
+            <span className="mt-1.5 rounded-pill border border-border bg-surface-2/70 px-3 py-1 font-mono text-[11.5px] text-muted-2">
+              房间 {state.roomId}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* 给顶部按钮和底部控制条让出安全区，弹幕只在画面中间飞 */}
       <div className="pointer-events-none absolute inset-x-0 top-[64px] bottom-[92px] z-[4]">

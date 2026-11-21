@@ -150,6 +150,7 @@ export class ViewerSession {
   mediaStream: MediaStream | null = null;
   remoteVoiceStream: MediaStream | null = null;
   remoteCameraStream: MediaStream | null = null;
+  private unwatchRemoteCamera: (() => void) | null = null;
   localCameraStream: MediaStream | null = null;
   remoteVoiceLevel: AudioLevel | null = null;
 
@@ -206,6 +207,7 @@ export class ViewerSession {
   dispose(): void {
     this.send({ type: 'bye', channel: 'media' });
     this.mic.close();
+    this.watchRemoteCamera(null);
     this.signaling?.close();
   }
 
@@ -412,6 +414,7 @@ export class ViewerSession {
         } else if (channel === 'camera') {
           this.remoteCameraStream = stream;
           this.patch({ remoteCameraOn: true, remoteCameraMuted: false });
+          this.watchRemoteCamera(stream);
         } else {
           this.remoteVoiceStream = stream;
           this.remoteVoiceLevel?.dispose();
@@ -459,6 +462,47 @@ export class ViewerSession {
     return this.mediaLink;
   }
 
+  /**
+   * 远端摄像头的轨道可能是「还在但已经静音」的（对方关掉摄像头、页面挂起、
+   * 或者链路抖了）。这种情况以前会在小窗里留一块黑框，得手动点 ×，
+   * 所以这里盯着轨道的 mute/unmute/ended，直接让快照跟着变。
+   */
+  private watchRemoteCamera(stream: MediaStream | null): void {
+    this.unwatchRemoteCamera?.();
+    this.unwatchRemoteCamera = null;
+    const track = stream?.getVideoTracks()[0];
+    if (!track) return;
+
+    let live = false;
+    const onUnmute = (): void => {
+      live = true;
+      window.clearTimeout(grace);
+      this.patch({ remoteCameraMuted: false });
+    };
+    const onMute = (): void => {
+      if (live) this.patch({ remoteCameraMuted: true });
+    };
+    const onEnded = (): void => {
+      this.remoteCameraStream = null;
+      this.watchRemoteCamera(null);
+      this.patch({ remoteCameraOn: false, remoteCameraMuted: false });
+    };
+    // 刚建好的轨道会先静音几百毫秒才收到第一帧，别一上来就把小窗收掉
+    const grace = window.setTimeout(() => {
+      if (!live) this.patch({ remoteCameraMuted: true });
+    }, 1500);
+
+    track.addEventListener('unmute', onUnmute);
+    track.addEventListener('mute', onMute);
+    track.addEventListener('ended', onEnded);
+    this.unwatchRemoteCamera = () => {
+      window.clearTimeout(grace);
+      track.removeEventListener('unmute', onUnmute);
+      track.removeEventListener('mute', onMute);
+      track.removeEventListener('ended', onEnded);
+    };
+  }
+
   private resyncOutbound(): void {
     if (!this.snapshot.hostOnline) return;
     const micTrack = this.mic.outboundTrack;
@@ -477,6 +521,7 @@ export class ViewerSession {
       this.cameraLink?.close();
       this.cameraLink = null;
       this.remoteCameraStream = null;
+      this.watchRemoteCamera(null);
       this.patch({ remoteCameraOn: false });
     } else {
       this.mediaLink?.close();
