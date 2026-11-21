@@ -726,7 +726,14 @@ function viewerInfos(room: Room): ViewerInfo[] {
   return [...room.viewers.values()].map(({ viewerId, joinedAt }) => ({ viewerId, joinedAt }));
 }
 
-/** 房主 → 所有观众。观众之间永远不互发，只能经由房主 */
+/** 观众 → 除自己以外的其他观众（观众之间直连摄像头用，不经过房主） */
+function broadcastToOtherViewers(room: Room, exceptViewerId: string, payload: unknown): void {
+  for (const viewer of room.viewers.values()) {
+    if (viewer.viewerId !== exceptViewerId) sendTo(viewer.socket, payload);
+  }
+}
+
+/** 房主 → 所有观众 */
 function broadcastToViewers(room: Room, payload: unknown): void {
   for (const viewer of room.viewers.values()) sendTo(viewer.socket, payload);
 }
@@ -768,6 +775,13 @@ function kickViewer(room: Room, viewerId: string, by: WebSocket): void {
 
   console.log(`[signal] viewer ${viewerId} kicked from ${room.id}`);
   sendTo(room.host, {
+    type: 'viewer-offline',
+    viewerId,
+    joinedAt: session.joinedAt,
+    reason: 'kicked',
+    ...roomStatus(room),
+  });
+  broadcastToOtherViewers(room, viewerId, {
     type: 'viewer-offline',
     viewerId,
     joinedAt: session.joinedAt,
@@ -912,9 +926,17 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
       peerOnline: isOnline(room.host),
       ...roomStatus(room),
       joinedAt: session.joinedAt,
+      // 同房间的其他观众：观众的摄像头是彼此直连的，需要知道跟谁建连
+      peers: viewerInfos(room).filter((info) => info.viewerId !== session.viewerId),
     });
 
     sendTo(room.host, {
+      type: 'viewer-online',
+      viewerId: session.viewerId,
+      joinedAt: session.joinedAt,
+      ...roomStatus(room),
+    });
+    broadcastToOtherViewers(room, session.viewerId, {
       type: 'viewer-online',
       viewerId: session.viewerId,
       joinedAt: session.joinedAt,
@@ -983,10 +1005,22 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
     if (type === 'playback-state') return;
     // 动作白名单：isSignalMessage 只看 type，这里必须再验一次
     if (type === 'playback-command' && !isPlaybackCommand(msg)) return;
-    // 观众的只能发给房主，永远不发给别的观众；
-    // 顺手盖上 from（覆盖客户端自带的值，防止冒充），房主才知道这条是谁的
+    // 观众的信令默认发给房主；带了 to 就发给同房间的另一个观众
+    // （观众的摄像头是彼此直连的，SDP 必须点对点）
+    // 顺手盖上 from（覆盖客户端自带的值，防止冒充）
     const from = join?.session.viewerId;
     if (!from) return;
+    const to = (msg as { to?: unknown }).to;
+    if (typeof to === 'string' && to.length > 0) {
+      if (to === from) return;
+      const target = room.viewers.get(to);
+      if (!target) {
+        sendTo(ws, { type: 'error', reason: 'viewer-not-found' });
+        return;
+      }
+      sendTo(target.socket, { ...msg, from });
+      return;
+    }
     sendTo(room.host, { ...msg, from });
   });
 
@@ -1008,6 +1042,13 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
 
     room.viewers.delete(session.viewerId);
     sendTo(room.host, {
+      type: 'viewer-offline',
+      viewerId: session.viewerId,
+      joinedAt: session.joinedAt,
+      reason: 'left',
+      ...roomStatus(room),
+    });
+    broadcastToOtherViewers(room, session.viewerId, {
       type: 'viewer-offline',
       viewerId: session.viewerId,
       joinedAt: session.joinedAt,

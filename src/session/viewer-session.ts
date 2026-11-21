@@ -5,7 +5,7 @@ import { PeerLink } from '@/client/rtc';
 import type { PeerStats } from '@/client/rtc';
 import { setReceiverBuffer } from '@/client/playback-buffer';
 import { Signaling } from '@/client/signaling';
-import { formatBitrate } from '@/client/ui';
+import { cameraLabel, formatBitrate } from '@/client/ui';
 import type { VideoQuality } from '@/client/video-quality';
 import type { AnyMessage, Channel, IceServerConfig, PlaybackStateFields, SignalMessage } from '@/shared/protocol';
 import {
@@ -45,6 +45,13 @@ export interface ViewerOverlay {
   action?: 'enter' | 'play';
 }
 
+interface RemoteCamera {
+  stream: MediaStream;
+  /** 有没有真的收到画面 */
+  live: boolean;
+  unwatch: () => void;
+}
+
 export interface ViewerSnapshot {
   roomId: string | null;
   hostOnline: boolean;
@@ -54,8 +61,8 @@ export interface ViewerSnapshot {
   micMuted: boolean;
   cameraOpen: boolean;
   cameraEnabled: boolean;
-  remoteCameraOn: boolean;
-  remoteCameraMuted: boolean;
+  /** 现在真的能看的远端摄像头（房主 / 其他观众），按「房主优先」排好 */
+  remoteCameras: Array<{ id: string; label: string }>;
   /** 房主的语音流是否已经到达（驱动 <audio> 重新绑定，胶囊变化并不能代表这件事） */
   remoteVoiceReady: boolean;
   hasMedia: boolean;
@@ -82,8 +89,7 @@ function initial(): ViewerSnapshot {
     micMuted: false,
     cameraOpen: false,
     cameraEnabled: true,
-    remoteCameraOn: false,
-    remoteCameraMuted: false,
+    remoteCameras: [],
     remoteVoiceReady: false,
     hasMedia: false,
     overlay: {
@@ -149,8 +155,12 @@ export class ViewerSession {
 
   mediaStream: MediaStream | null = null;
   remoteVoiceStream: MediaStream | null = null;
-  remoteCameraStream: MediaStream | null = null;
-  private unwatchRemoteCamera: (() => void) | null = null;
+  /** 自己的观众 id，观众之间直连时用来决定谁让谁（perfect negotiation） */
+  private viewerId: string | null = null;
+  /** 远端摄像头：'host' 或别的观众的 viewerId —— 只放真的收到画面的 */
+  private cameras = new Map<string, RemoteCamera>();
+  /** 观众 ↔ 观众 的摄像头直连（房主那条走 cameraLink） */
+  private peerCameraLinks = new Map<string, PeerLink>();
   localCameraStream: MediaStream | null = null;
   remoteVoiceLevel: AudioLevel | null = null;
 
@@ -207,7 +217,8 @@ export class ViewerSession {
   dispose(): void {
     this.send({ type: 'bye', channel: 'media' });
     this.mic.close();
-    this.watchRemoteCamera(null);
+    this.trackCamera('host', null);
+    this.closeAllPeerCameras();
     this.signaling?.close();
   }
 
@@ -359,6 +370,7 @@ export class ViewerSession {
           });
         } else if (code === 4006) {
           this.teardownLinks();
+          this.closeAllPeerCameras();
           this.showOverlay({
             kind: 'kicked',
             title: '你已被移出房间',
@@ -377,6 +389,7 @@ export class ViewerSession {
           void this.checkPassword();
         } else if (code === 4007) {
           this.teardownLinks();
+          this.closeAllPeerCameras();
           this.showOverlay({
             kind: 'full',
             title: '房间人数已满',
@@ -412,9 +425,7 @@ export class ViewerSession {
           this.patch({ hasMedia: true });
           this.hideOverlay();
         } else if (channel === 'camera') {
-          this.remoteCameraStream = stream;
-          this.patch({ remoteCameraOn: true, remoteCameraMuted: true });
-          this.watchRemoteCamera(stream);
+          this.trackCamera('host', stream);
         } else {
           this.remoteVoiceStream = stream;
           this.remoteVoiceLevel?.dispose();
@@ -446,6 +457,40 @@ export class ViewerSession {
     this.patch({ status: { text, kind }, statsText: text });
   }
 
+  /**
+   * 观众之间的摄像头直连。
+   *
+   * 两个人的 id 大小关系决定谁是 polite —— 两边算出来的结果必须相反，
+   * 否则同时开摄像头时会撞 offer。
+   */
+  private ensurePeerCamera(peerId: string): PeerLink {
+    const existing = this.peerCameraLinks.get(peerId);
+    if (existing) return existing;
+
+    const link = new PeerLink({
+      channel: 'camera',
+      iceServers: this.iceServers,
+      polite: (this.viewerId ?? '') > peerId,
+      // 观众之间的这条路只传小窗，压得比房主那条还低
+      videoBitrate: 700_000,
+      videoFramerate: 20,
+      send: (msg) => this.signaling?.send({ ...msg, to: peerId }),
+      onTrack: (stream) => this.trackCamera(peerId, stream),
+    });
+    this.peerCameraLinks.set(peerId, link);
+    return link;
+  }
+
+  private closePeerCamera(peerId: string): void {
+    this.peerCameraLinks.get(peerId)?.close();
+    this.peerCameraLinks.delete(peerId);
+    this.trackCamera(peerId, null);
+  }
+
+  private closeAllPeerCameras(): void {
+    for (const peerId of [...this.peerCameraLinks.keys()]) this.closePeerCamera(peerId);
+  }
+
   private ensureLink(channel: Channel): PeerLink {
     if (channel === 'voice') {
       if (!this.voiceLink) this.voiceLink = this.newLink('voice');
@@ -468,38 +513,98 @@ export class ViewerSession {
    *     的 video），以前会在角落留个黑框，得手动点 ×；
    *   - 对端页面挂起 / 关页面 / 链路抖动时，`camera-state` 这条消息根本发不出来。
    * 所以默认当它是关的，只有真的收到帧（track 触发 unmute）或对方明确说「开了」
-   * （`camera-state {on:true}`）才显示；mute / ended 立刻收掉。
+   * （`camera-state {on:true}`）才进列表；mute / ended 立刻移走。
+   *
+   * id：'host' 是房主，其余是别的观众的 viewerId。
    */
-  private watchRemoteCamera(stream: MediaStream | null): void {
-    this.unwatchRemoteCamera?.();
-    this.unwatchRemoteCamera = null;
-    const track = stream?.getVideoTracks()[0];
-    if (!track) return;
+  private trackCamera(id: string, stream: MediaStream | null): void {
+    this.cameras.get(id)?.unwatch();
+    this.cameras.delete(id);
+    if (!stream) {
+      this.syncCameras();
+      return;
+    }
 
-    const onUnmute = (): void => this.patch({ remoteCameraMuted: false });
-    const onMute = (): void => this.patch({ remoteCameraMuted: true });
-    const onEnded = (): void => {
-      this.remoteCameraStream = null;
-      this.watchRemoteCamera(null);
-      this.patch({ remoteCameraOn: false, remoteCameraMuted: true });
+    const track = stream.getVideoTracks()[0];
+    const entry: RemoteCamera = {
+      stream,
+      live: false,
+      unwatch: () => {},
+    };
+    const setLive = (live: boolean): void => {
+      if (entry.live === live) return;
+      entry.live = live;
+      this.syncCameras();
+    };
+    const onUnmute = (): void => setLive(true);
+    const onMute = (): void => setLive(false);
+    const onEnded = (): void => this.trackCamera(id, null);
+
+    track?.addEventListener('unmute', onUnmute);
+    track?.addEventListener('mute', onMute);
+    track?.addEventListener('ended', onEnded);
+    entry.unwatch = () => {
+      track?.removeEventListener('unmute', onUnmute);
+      track?.removeEventListener('mute', onMute);
+      track?.removeEventListener('ended', onEnded);
     };
 
-    track.addEventListener('unmute', onUnmute);
-    track.addEventListener('mute', onMute);
-    track.addEventListener('ended', onEnded);
-    this.unwatchRemoteCamera = () => {
-      track.removeEventListener('unmute', onUnmute);
-      track.removeEventListener('mute', onMute);
-      track.removeEventListener('ended', onEnded);
-    };
+    this.cameras.set(id, entry);
+    this.syncCameras();
   }
 
+  /** 对方发来 camera-state：只有在真的有关联的流时才更新，避免凭空冒出小窗 */
+  private markCameraState(id: string, on: boolean): void {
+    const entry = this.cameras.get(id);
+    if (!entry || entry.live === on) return;
+    // 关摄像头时远端轨道不会变成 muted（只是发黑帧），只能靠这条消息收窗
+    entry.live = on;
+    this.syncCameras();
+  }
+
+  private syncCameras(): void {
+    const list = [...this.cameras.entries()]
+      .filter(([, entry]) => entry.live)
+      .map(([id]) => ({ id, label: cameraLabel(id) }))
+      // 房主永远排第一，其余按 id 稳定排序
+      .sort((a, b) => (a.id === 'host' ? -1 : b.id === 'host' ? 1 : a.id.localeCompare(b.id)));
+    const current = this.snapshot.remoteCameras;
+    const same =
+      current.length === list.length &&
+      current.every((item, i) => item.id === list[i]?.id && item.label === list[i]?.label);
+    if (!same) this.patch({ remoteCameras: list });
+  }
+
+  /** 页面拿流用这个：没在列表里的、或者没收到画面的都返回 null */
+  remoteCameraStreamOf(id: string): MediaStream | null {
+    const entry = this.cameras.get(id);
+    return entry && entry.live ? entry.stream : null;
+  }
+
+
   private resyncOutbound(): void {
-    if (!this.snapshot.hostOnline) return;
     const micTrack = this.mic.outboundTrack;
-    if (micTrack) this.ensureLink('voice').sendTrack(micTrack, new MediaStream([micTrack]));
     const cameraTrack = this.camera.videoTrack;
-    if (cameraTrack) this.ensureLink('camera').sendTrack(cameraTrack, new MediaStream([cameraTrack]));
+
+    if (this.snapshot.hostOnline) {
+      if (micTrack) this.ensureLink('voice').sendTrack(micTrack, new MediaStream([micTrack]));
+      if (cameraTrack) this.ensureLink('camera').sendTrack(cameraTrack, new MediaStream([cameraTrack]));
+    }
+
+    // 观众之间：我的摄像头也要发给其他观众（房主不在线时同样有效）
+    if (cameraTrack) {
+      for (const peerId of this.peerCameraLinks.keys()) {
+        this.ensurePeerCamera(peerId).sendTrack(cameraTrack, new MediaStream([cameraTrack]));
+      }
+    }
+  }
+
+  /** 摄像头开关要同时告诉房主和其他观众：小窗是按这条消息决定显不显示的 */
+  private sendCameraState(on: boolean): void {
+    this.send({ type: 'camera-state', on });
+    for (const peerId of this.peerCameraLinks.keys()) {
+      this.signaling?.send({ type: 'camera-state', on, to: peerId });
+    }
   }
 
   private closeLink(channel: Channel): void {
@@ -511,9 +616,7 @@ export class ViewerSession {
     } else if (channel === 'camera') {
       this.cameraLink?.close();
       this.cameraLink = null;
-      this.remoteCameraStream = null;
-      this.watchRemoteCamera(null);
-      this.patch({ remoteCameraOn: false });
+      this.trackCamera('host', null);
     } else {
       this.mediaLink?.close();
       this.mediaLink = null;
@@ -664,7 +767,7 @@ export class ViewerSession {
     if (this.camera.isOpen) {
       const next = !this.camera.enabled;
       this.camera.setEnabled(next);
-      this.send({ type: 'camera-state', on: next });
+      this.sendCameraState(next);
       this.patch({ cameraEnabled: next });
       return;
     }
@@ -672,7 +775,7 @@ export class ViewerSession {
       const track = await this.camera.open();
       this.localCameraStream = new MediaStream([track]);
       this.resyncOutbound();
-      this.send({ type: 'camera-state', on: true });
+      this.sendCameraState(true);
       this.patch({ cameraOpen: true, cameraEnabled: true });
     } catch (err) {
       toast(`摄像头打开失败：${(err as Error).message}`);
@@ -747,6 +850,13 @@ export class ViewerSession {
         if (msg.role === 'viewer' && this.roomId) {
           sessionStorage.setItem(VIEWER_ID_KEY + this.roomId, msg.viewerId);
           this.signaling?.setViewerId(msg.viewerId);
+          this.viewerId = msg.viewerId;
+          // 先进房间的人：把已经在房间里的观众一次性建好直连
+          for (const peer of msg.peers ?? []) {
+            if (peer.viewerId !== msg.viewerId) this.ensurePeerCamera(peer.viewerId);
+          }
+          // 我可能先开着摄像头，新认识的人也要收到
+          this.resyncOutbound();
         }
         this.send({ type: 'quality-request', quality: 'auto' });
         this.patch({ hostOnline: msg.peerOnline });
@@ -755,7 +865,7 @@ export class ViewerSession {
           this.hideOverlay();
           this.resyncOutbound();
           if (this.mic.isOpen) this.send({ type: 'voice-state', on: !this.mic.muted });
-          if (this.camera.isOpen) this.send({ type: 'camera-state', on: this.camera.enabled });
+          if (this.camera.isOpen) this.sendCameraState(this.camera.enabled);
         } else {
           this.markPlaybackUnavailable('房主还没开播，源控制暂不可用');
           this.showOverlay({
@@ -803,7 +913,20 @@ export class ViewerSession {
         this.resyncOutbound();
         // 房主刚上线（比如刷新过），把它需要知道的我的状态补一遍
         if (this.mic.isOpen) this.send({ type: 'voice-state', on: !this.mic.muted });
-        if (this.camera.isOpen) this.send({ type: 'camera-state', on: this.camera.enabled });
+        if (this.camera.isOpen) this.sendCameraState(this.camera.enabled);
+        break;
+
+      case 'viewer-online':
+        if (msg.viewerId !== this.viewerId) {
+          // 对方可能是断线重连（同一个 id、新连接），旧链路已经废了，重建
+          this.closePeerCamera(msg.viewerId);
+          this.ensurePeerCamera(msg.viewerId);
+          this.resyncOutbound();
+        }
+        break;
+
+      case 'viewer-offline':
+        this.closePeerCamera(msg.viewerId);
         break;
 
       case 'host-offline':
@@ -822,6 +945,7 @@ export class ViewerSession {
       case 'viewer-kicked':
         this.patch({ hostOnline: false });
         this.teardownLinks();
+        this.closeAllPeerCameras();
         this.setStatus('已被移出房间', 'bad');
         this.markPlaybackUnavailable('已离开房间，源控制不可用');
         this.signaling?.close();
@@ -833,13 +957,20 @@ export class ViewerSession {
         });
         break;
 
-      case 'offer':
-        void this.ensureLink(msg.channel).handleMessage(msg);
+      case 'offer': {
+        // 带 from 的是别的观众发来的（观众之间摄像头直连），其余是房主
+        if (msg.from) void this.ensurePeerCamera(msg.from).handleMessage(msg);
+        else void this.ensureLink(msg.channel).handleMessage(msg);
         break;
+      }
 
       case 'answer':
       case 'ice':
       case 'renegotiate': {
+        if (msg.from) {
+          void this.peerCameraLinks.get(msg.from)?.handleMessage(msg);
+          break;
+        }
         const link =
           msg.channel === 'voice' ? this.voiceLink : msg.channel === 'camera' ? this.cameraLink : this.mediaLink;
         void link?.handleMessage(msg);
@@ -855,7 +986,7 @@ export class ViewerSession {
         break;
 
       case 'camera-state':
-        this.patch({ remoteCameraMuted: !msg.on });
+        this.markCameraState(msg.from ?? 'host', msg.on);
         break;
 
       case 'chat': {

@@ -114,6 +114,8 @@ export type ServerMessage =
       viewerCount: number;
       maxViewers: number;
       joinedAt: number;
+      /** 同房间的其他观众：观众的摄像头彼此直连，需要知道跟谁建连 */
+      peers?: ViewerInfo[];
     }
   | { type: 'host-online' }
   | { type: 'host-offline' }

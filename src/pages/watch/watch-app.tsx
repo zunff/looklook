@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import * as React from 'react';
 import { CameraPip } from '@/components/camera-pip';
+import type { CameraSource } from '@/components/camera-pip';
 import { ChatPanel } from '@/components/chat/chat-panel';
 import { DanmakuLayer } from '@/components/danmaku-layer';
 import type { DanmakuHandle } from '@/components/danmaku-layer';
@@ -241,9 +242,11 @@ export function WatchApp() {
 
 
   // 摄像头关了就是 null，小窗不再留空框
-  const remotePipStream = state.remoteCameraMuted ? null : session.remoteCameraStream;
-  const localPipStream = state.cameraEnabled ? session.localCameraStream : null;
-  const pipAvailable = !!(remotePipStream || localPipStream);
+  const remoteSources = state.remoteCameras
+    .map((cam) => ({ ...cam, stream: session.remoteCameraStreamOf(cam.id) }))
+    .filter((cam): cam is CameraSource => !!cam.stream);
+  const selfSource = state.cameraEnabled ? session.localCameraStream : null;
+  const pipAvailable = remoteSources.length > 0 || !!selfSource;
 
   // ---- 手机手势：左半边上下滑调亮度，右半边调音量 ----
   const [brightness, setBrightness] = React.useState(1);
@@ -389,8 +392,8 @@ export function WatchApp() {
 
       <CameraPip
         className="bottom-[calc(90px+var(--safe-bottom))] left-3 z-[5] w-[22%] min-w-[92px] max-w-[200px]"
-        remote={remotePipStream}
-        local={localPipStream}
+        self={selfSource}
+        remotes={remoteSources}
         hidden={pipHidden}
         onHiddenChange={setPipHidden}
         storageKey="looklook.pipSize.viewer"

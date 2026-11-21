@@ -16,6 +16,7 @@ import {
 import * as React from 'react';
 import { ChatPanel } from '@/components/chat/chat-panel';
 import { CameraPip } from '@/components/camera-pip';
+import type { CameraSource } from '@/components/camera-pip';
 import { DanmakuLayer } from '@/components/danmaku-layer';
 import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
@@ -200,9 +201,11 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
   }, [chatOpen, immersive, onChatOpen, session, showSettings, showViewers, toggleImmersive]);
 
   // 摄像头关了就是 null，小窗整个不渲染（不再留「摄像头已关」的空框）
-  const remotePipStream = state.remoteCameraMuted ? null : session.remoteCameraStream;
-  const localPipStream = state.cameraEnabled ? session.cameraStream : null;
-  const pipAvailable = !!(remotePipStream || localPipStream);
+  const remoteSources = state.remoteCameras
+    .map((cam) => ({ ...cam, stream: session.remoteCameraStreamOf(cam.id) }))
+    .filter((cam): cam is CameraSource => !!cam.stream);
+  const selfSource = state.cameraEnabled ? session.cameraStream : null;
+  const pipAvailable = remoteSources.length > 0 || !!selfSource;
 
   return (
     <section
@@ -248,8 +251,8 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
 
         <CameraPip
           className="bottom-[60px] left-3 w-[22%] min-w-[92px] max-w-[200px]"
-          remote={remotePipStream}
-          local={localPipStream}
+          self={selfSource}
+          remotes={remoteSources}
           hidden={pipHidden}
           onHiddenChange={setPipHidden}
           storageKey="looklook.pipSize.host"

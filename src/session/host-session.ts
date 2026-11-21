@@ -8,7 +8,7 @@ import { SourceControlClient } from '@/client/source-control';
 import type { SourceControlState } from '@/client/source-control';
 import { describeSilence, detectCaptureCapability, diagnoseCapture } from '@/client/capture-audio';
 import type { CaptureProblem } from '@/client/capture-audio';
-import { formatBitrate } from '@/client/ui';
+import { cameraLabel, formatBitrate } from '@/client/ui';
 import { isVideoQuality } from '@/client/video-quality';
 import type { VideoQuality } from '@/client/video-quality';
 import type { AnyMessage, Channel, IceServerConfig, PlaybackAction, SignalMessage, ViewerInfo } from '@/shared/protocol';
@@ -25,6 +25,15 @@ export interface Pill {
 const STORAGE_KEY = 'looklook.host';
 const VOLUME_KEY = 'looklook.volume';
 
+interface RemoteCamera {
+  stream: MediaStream;
+  /** 有没有真的收到画面 */
+  live: boolean;
+  /** 最近一次变「开」的时间，多观众时用来决定先给谁 */
+  since: number;
+  unwatch: () => void;
+}
+
 export interface HostSnapshot {
   roomId: string | null;
   watchUrl: string | null;
@@ -39,8 +48,8 @@ export interface HostSnapshot {
   cameraOpen: boolean;
   cameraEnabled: boolean;
   /** 对方摄像头的真实状态（是否在推流 / 是否被对方关掉） */
-  remoteCameraOn: boolean;
-  remoteCameraMuted: boolean;
+  /** 现在真的能看的观众摄像头，按「最近开的那位在前」排好 */
+  remoteCameras: Array<{ id: string; label: string }>;
   /** 对方语音流是否已挂上（驱动 <audio> 重新绑定） */
   remoteVoiceReady: boolean;
   capturing: boolean;
@@ -87,8 +96,7 @@ function initialSnapshot(): HostSnapshot {
     micMuted: false,
     cameraOpen: false,
     cameraEnabled: true,
-    remoteCameraOn: false,
-    remoteCameraMuted: false,
+    remoteCameras: [],
     remoteVoiceReady: false,
     capturing: false,
     captureBlocked: null,
@@ -142,7 +150,7 @@ export class HostSession {
   private lastPlaybackBroadcastKey = '';
   private qualityUpdate: Promise<void> = Promise.resolve();
   private remoteVoiceViewerId: string | null = null;
-  private remoteCameraViewerId: string | null = null;
+
 
   chat: ChatStore | null = null;
   chatOpen = false;
@@ -152,8 +160,8 @@ export class HostSession {
   /** 交给 <video> / <audio> 直接挂载的对象 */
   captureStream: MediaStream | null = null;
   cameraStream: MediaStream | null = null;
-  remoteCameraStream: MediaStream | null = null;
-  private unwatchRemoteCamera: (() => void) | null = null;
+  /** 观众摄像头：viewerId → 流（只放真的收到画面的） */
+  private cameras = new Map<string, RemoteCamera>();
   remoteVoiceStream: MediaStream | null = null;
 
   // ---------------------------------------------------------------- 订阅
@@ -208,7 +216,7 @@ export class HostSession {
   dispose(): void {
     this.stream?.getTracks().forEach((track) => track.stop());
     this.mic.close();
-    this.watchRemoteCamera(null);
+    this.closeAllCameras();
     this.signaling?.close();
     this.sourceControl?.dispose();
   }
@@ -734,10 +742,7 @@ export class HostSession {
       },
       onTrack: (stream) => {
         if (channel === 'camera') {
-          this.remoteCameraViewerId = viewerId;
-          this.remoteCameraStream = stream;
-          this.patch({ remoteCameraOn: true, remoteCameraMuted: true });
-          this.watchRemoteCamera(stream);
+          this.trackCamera(viewerId, stream);
         } else if (channel === 'voice') {
           this.remoteVoiceViewerId = viewerId;
           this.remoteVoiceStream = stream;
@@ -782,36 +787,69 @@ export class HostSession {
   }
 
   /**
-   * 远端摄像头轨道「存在」不等于「有画面」：
-   *   - 对端根本没开摄像头时，协商出来的接收轨道照样在（Safari 上就是一个一直黑着
-   *     的 video），以前会在角落留个黑框，得手动点 ×；
-   *   - 对端页面挂起 / 关页面 / 链路抖动时，`camera-state` 这条消息根本发不出来。
+   * 观众摄像头：轨道「存在」不等于「有画面」——对方没开摄像头时，协商出来的
+   * 接收轨道照样在（Safari 上就是一个一直黑着的 video），以前会留个黑框。
    * 所以默认当它是关的，只有真的收到帧（track 触发 unmute）或对方明确说「开了」
-   * （`camera-state {on:true}`）才显示；mute / ended 立刻收掉。
+   * （`camera-state {on:true}`）才进列表；mute / ended 立刻移走。
+   *
+   * 多观众时列表里有多个，页面上的小窗自己选看哪一个。
    */
-  private watchRemoteCamera(stream: MediaStream | null): void {
-    this.unwatchRemoteCamera?.();
-    this.unwatchRemoteCamera = null;
-    const track = stream?.getVideoTracks()[0];
-    if (!track) return;
+  private trackCamera(viewerId: string, stream: MediaStream | null): void {
+    this.cameras.get(viewerId)?.unwatch();
+    this.cameras.delete(viewerId);
+    if (!stream) {
+      this.syncCameras();
+      return;
+    }
 
-    const onUnmute = (): void => this.patch({ remoteCameraMuted: false });
-    const onMute = (): void => this.patch({ remoteCameraMuted: true });
-    const onEnded = (): void => {
-      this.remoteCameraStream = null;
-      this.watchRemoteCamera(null);
-      this.patch({ remoteCameraOn: false, remoteCameraMuted: true });
+    const track = stream.getVideoTracks()[0];
+    const entry: RemoteCamera = { stream, live: false, since: Date.now(), unwatch: () => {} };
+    const setLive = (live: boolean): void => {
+      if (entry.live === live) return;
+      entry.live = live;
+      if (live) entry.since = Date.now();
+      this.syncCameras();
+    };
+    const onUnmute = (): void => setLive(true);
+    const onMute = (): void => setLive(false);
+    const onEnded = (): void => this.trackCamera(viewerId, null);
+
+    track?.addEventListener('unmute', onUnmute);
+    track?.addEventListener('mute', onMute);
+    track?.addEventListener('ended', onEnded);
+    entry.unwatch = () => {
+      track?.removeEventListener('unmute', onUnmute);
+      track?.removeEventListener('mute', onMute);
+      track?.removeEventListener('ended', onEnded);
     };
 
-    track.addEventListener('unmute', onUnmute);
-    track.addEventListener('mute', onMute);
-    track.addEventListener('ended', onEnded);
-    this.unwatchRemoteCamera = () => {
-      track.removeEventListener('unmute', onUnmute);
-      track.removeEventListener('mute', onMute);
-      track.removeEventListener('ended', onEnded);
-    };
+    this.cameras.set(viewerId, entry);
+    this.syncCameras();
   }
+
+  private syncCameras(): void {
+    const list = [...this.cameras.entries()]
+      .filter(([, entry]) => entry.live)
+      // 最近开摄像头的那位排前面，房主的小窗默认先给新人看
+      .sort((a, b) => b[1].since - a[1].since)
+      .map(([id]) => ({ id, label: cameraLabel(id) }));
+    const current = this.snapshot.remoteCameras;
+    const same =
+      current.length === list.length &&
+      current.every((item, i) => item.id === list[i]?.id && item.label === list[i]?.label);
+    if (!same) this.patch({ remoteCameras: list });
+  }
+
+  private closeAllCameras(): void {
+    for (const viewerId of [...this.cameras.keys()]) this.trackCamera(viewerId, null);
+  }
+
+  /** 页面拿流用这个：没在列表里的、或者没收到画面的都返回 null */
+  remoteCameraStreamOf(viewerId: string): MediaStream | null {
+    const entry = this.cameras.get(viewerId);
+    return entry && entry.live ? entry.stream : null;
+  }
+
 
   private resyncOutbound(viewerId?: string): void {
     const ids = viewerId ? [viewerId] : [...this.viewerLinks.keys()];
@@ -869,12 +907,7 @@ export class HostSession {
     } else {
       links.camera?.close();
       links.camera = null;
-      if (this.remoteCameraViewerId === viewerId) {
-        this.remoteCameraViewerId = null;
-        this.remoteCameraStream = null;
-        this.watchRemoteCamera(null);
-        this.patch({ remoteCameraOn: false });
-      }
+      this.trackCamera(viewerId, null);
     }
   }
 
@@ -990,11 +1023,22 @@ export class HostSession {
         });
         break;
 
-      case 'camera-state':
-        if (!msg.from || this.remoteCameraViewerId === null || this.remoteCameraViewerId === msg.from) {
-          this.patch({ remoteCameraMuted: !msg.on });
+      case 'camera-state': {
+        const entry = msg.from ? this.cameras.get(msg.from) : undefined;
+        if (!entry) break;
+        if (msg.on) {
+          if (!entry.live) {
+            entry.live = true;
+            entry.since = Date.now();
+            this.syncCameras();
+          }
+        } else if (entry.live) {
+          // 关摄像头时远端轨道不会变成 muted（只是发黑帧），只能靠这条消息收窗
+          entry.live = false;
+          this.syncCameras();
         }
         break;
+      }
 
       case 'chat': {
         const message = this.chat?.receive(msg.text, msg.at);
