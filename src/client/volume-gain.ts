@@ -56,14 +56,13 @@ export class VolumeGain {
   /** 必须在用户手势里调用（iOS 要求上下文由手势创建/恢复） */
   async ensure(): Promise<boolean> {
     if (!this.needsWebAudio) return true;
-    // 上一次手势里没起来不算终局：下次手势再给一次机会
-    if (this.failed) this.failed = false;
     try {
       if (!this.ctx) {
         const Ctor =
           window.AudioContext ??
           (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!Ctor) {
+          // 真的没有 Web Audio：这条平台不用再试了
           this.failed = true;
           return false;
         }
@@ -73,16 +72,14 @@ export class VolumeGain {
           if (this.ctx?.state !== 'running') this.stale = true;
         };
       }
-      if (this.ctx.state !== 'running') await this.ctx.resume();
-      if (this.ctx.state !== 'running') {
-        this.failed = true;
-        return false;
-      }
+      if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
+      // 起不来不判死刑：iOS 上经常要用户多点一下才肯给音频会话，
+      // 上层下一次手势会再调一次，期间声音继续走媒体元素
+      if (this.ctx.state !== 'running') return false;
       // 上下文活了：把登记的流一次性接上（刚重建过就重接一遍）
       this.sync();
       return true;
     } catch {
-      this.failed = true;
       return false;
     }
   }

@@ -56,6 +56,16 @@ export const RemoteVoices = React.forwardRef<
     for (const el of els.current.values()) el.volume = volume;
   }, [gain, volume, webAudio]);
 
+  const playElements = React.useCallback((): void => {
+    for (const el of els.current.values()) {
+      if (!el.srcObject) continue;
+      void el
+        .play()
+        .then(() => onPlayable())
+        .catch(() => onBlocked());
+    }
+  }, [onBlocked, onPlayable]);
+
   React.useImperativeHandle(
     ref,
     () => ({
@@ -65,16 +75,29 @@ export const RemoteVoices = React.forwardRef<
           void gain.ensure();
           return;
         }
-        for (const el of els.current.values()) {
-          void el
-            .play()
-            .then(() => onPlayable())
-            .catch(() => onBlocked());
-        }
+        playElements();
       },
     }),
-    [gain, onBlocked, onPlayable, webAudio],
+    [gain, playElements, webAudio],
   );
+
+  /**
+   * 语音到达时那次 `play()` 在手机上多半会被自动播放策略拒掉。
+   *
+   * 以前只有「点画面」和右上角那个小喇叭会重试，用户不知道要点，就一直没声音
+   * —— 所以这里挂一个页面级的手势重试：随便点一下（点空白、点控制条、发弹幕都算）
+   * 就把每一路 `<audio>` 再播一次。已经在播的元素上再 `play()` 是幂等的。
+   */
+  React.useEffect(() => {
+    if (webAudio) return;
+    const retry = (): void => playElements();
+    document.addEventListener('pointerdown', retry, true);
+    document.addEventListener('touchend', retry, true);
+    return () => {
+      document.removeEventListener('pointerdown', retry, true);
+      document.removeEventListener('touchend', retry, true);
+    };
+  }, [playElements, webAudio]);
 
   // 元素播放这条路：槽位 i 放第 i 路语音，多余的元素 srcObject 置空，不会出声
   React.useEffect(() => {
@@ -94,12 +117,9 @@ export const RemoteVoices = React.forwardRef<
         continue;
       }
       if (el.srcObject !== source.stream) el.srcObject = source.stream;
-      void el
-        .play()
-        .then(() => onPlayable())
-        .catch(() => onBlocked());
     }
-  }, [sources, webAudio, onBlocked, onPlayable]);
+    playElements();
+  }, [sources, webAudio, playElements]);
 
   // iOS：每一路语音直接接进增益图（幂等，换流/关麦自己会拆）
   React.useEffect(() => {
