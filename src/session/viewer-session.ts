@@ -413,7 +413,7 @@ export class ViewerSession {
           this.hideOverlay();
         } else if (channel === 'camera') {
           this.remoteCameraStream = stream;
-          this.patch({ remoteCameraOn: true, remoteCameraMuted: false });
+          this.patch({ remoteCameraOn: true, remoteCameraMuted: true });
           this.watchRemoteCamera(stream);
         } else {
           this.remoteVoiceStream = stream;
@@ -463,9 +463,12 @@ export class ViewerSession {
   }
 
   /**
-   * 远端摄像头的轨道可能是「还在但已经静音」的（对方关掉摄像头、页面挂起、
-   * 或者链路抖了）。这种情况以前会在小窗里留一块黑框，得手动点 ×，
-   * 所以这里盯着轨道的 mute/unmute/ended，直接让快照跟着变。
+   * 远端摄像头轨道「存在」不等于「有画面」：
+   *   - 对端根本没开摄像头时，协商出来的接收轨道照样在（Safari 上就是一个一直黑着
+   *     的 video），以前会在角落留个黑框，得手动点 ×；
+   *   - 对端页面挂起 / 关页面 / 链路抖动时，`camera-state` 这条消息根本发不出来。
+   * 所以默认当它是关的，只有真的收到帧（track 触发 unmute）或对方明确说「开了」
+   * （`camera-state {on:true}`）才显示；mute / ended 立刻收掉。
    */
   private watchRemoteCamera(stream: MediaStream | null): void {
     this.unwatchRemoteCamera?.();
@@ -473,30 +476,18 @@ export class ViewerSession {
     const track = stream?.getVideoTracks()[0];
     if (!track) return;
 
-    let live = false;
-    const onUnmute = (): void => {
-      live = true;
-      window.clearTimeout(grace);
-      this.patch({ remoteCameraMuted: false });
-    };
-    const onMute = (): void => {
-      if (live) this.patch({ remoteCameraMuted: true });
-    };
+    const onUnmute = (): void => this.patch({ remoteCameraMuted: false });
+    const onMute = (): void => this.patch({ remoteCameraMuted: true });
     const onEnded = (): void => {
       this.remoteCameraStream = null;
       this.watchRemoteCamera(null);
-      this.patch({ remoteCameraOn: false, remoteCameraMuted: false });
+      this.patch({ remoteCameraOn: false, remoteCameraMuted: true });
     };
-    // 刚建好的轨道会先静音几百毫秒才收到第一帧，别一上来就把小窗收掉
-    const grace = window.setTimeout(() => {
-      if (!live) this.patch({ remoteCameraMuted: true });
-    }, 1500);
 
     track.addEventListener('unmute', onUnmute);
     track.addEventListener('mute', onMute);
     track.addEventListener('ended', onEnded);
     this.unwatchRemoteCamera = () => {
-      window.clearTimeout(grace);
       track.removeEventListener('unmute', onUnmute);
       track.removeEventListener('mute', onMute);
       track.removeEventListener('ended', onEnded);
@@ -763,6 +754,8 @@ export class ViewerSession {
           this.setStatus('等待画面', 'warn');
           this.hideOverlay();
           this.resyncOutbound();
+          if (this.mic.isOpen) this.send({ type: 'voice-state', on: !this.mic.muted });
+          if (this.camera.isOpen) this.send({ type: 'camera-state', on: this.camera.enabled });
         } else {
           this.markPlaybackUnavailable('房主还没开播，源控制暂不可用');
           this.showOverlay({
@@ -808,6 +801,9 @@ export class ViewerSession {
         this.patch({ hostOnline: true });
         this.hideOverlay();
         this.resyncOutbound();
+        // 房主刚上线（比如刷新过），把它需要知道的我的状态补一遍
+        if (this.mic.isOpen) this.send({ type: 'voice-state', on: !this.mic.muted });
+        if (this.camera.isOpen) this.send({ type: 'camera-state', on: this.camera.enabled });
         break;
 
       case 'host-offline':
