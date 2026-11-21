@@ -11,9 +11,12 @@ import type { PeerStats } from './rtc.js';
 import { Signaling } from './signaling.js';
 import { must, setPill, toast, formatBitrate, canCaptureMic } from './ui.js';
 import type { AnyMessage, Channel, IceServerConfig, SignalMessage } from '../shared/protocol.js';
-import { parseRoomId } from '../shared/protocol.js';
+import { MAX_VIEWERS_PER_ROOM, parseRoomId } from '../shared/protocol.js';
 
 const els = {
+  stage: must("#watch-stage"),
+  quickSend: must<HTMLButtonElement>("#quick-send"),
+  sendDanmaku: must<HTMLInputElement>("#send-danmaku"),
   video: must<HTMLVideoElement>('#remote-video'),
   voice: must<HTMLAudioElement>('#remote-voice'),
   overlay: must('#overlay'),
@@ -62,6 +65,8 @@ const els = {
 
 const PASS_KEY = 'looklook.pass.';
 const VOLUME_KEY = 'looklook.volume';
+/** 服务端分配的观众 id，按房间分开存；重连时带回去可以复用自己上一次的座位 */
+const VIEWER_ID_KEY = 'looklook.viewerId.';
 
 const roomId = parseRoomId(location.pathname, location.search);
 
@@ -140,7 +145,7 @@ function setupChat(): void {
     inputEl: els.chatInput,
     emojiBtn: els.emojiToggle,
     emojiPanel: els.emojiPanel,
-    danmakuCheckbox: els.danmakuToggle,
+    danmakuCheckbox: els.sendDanmaku,
     emptyEl: els.chatEmpty,
     onSend: (text, useDanmaku) => {
       sendSignal({ type: 'chat', text, at: Date.now(), danmaku: useDanmaku });
@@ -442,15 +447,33 @@ function connect(): void {
     roomId,
     role: 'viewer',
     token: state.token ?? undefined,
+    // 断线重连时带上原来那个 viewerId，服务端会把它当成同一个人而不是新观众
+    viewerId: sessionStorage.getItem(VIEWER_ID_KEY + roomId) ?? undefined,
     onStatus: (text, kind) => setStat(text, kind),
     onMessage: handleMessage,
     onClose: (code) => {
       if (code === 4004) {
         showOverlay('房间不存在或已过期', '请向房主要一个新链接', { showCode: false });
       } else if (code === 4002) {
-        showOverlay('这个房间已在另一个页面打开', '同一个房间只能有一个观众。你在别处打开了它，这里已断开。', {
+        showOverlay('这个观众位已在另一个页面打开', '你在另一个标签页里打开了同一个房间，这里已断开。', {
           showCode: false,
           hint: '关掉那个页面后刷新本页即可重新接上。',
+        });
+      } else if (code === 4006) {
+        // 被房主踢了：信令层已经不会再自动重连，这里只负责把画面收干净
+        state.hostOnline = false;
+        closeLink('media');
+        closeLink('voice');
+        closeLink('camera');
+        showOverlay('你已被移出房间', '房主把你移出了这个房间，页面不会自动重连。', {
+          showCode: false,
+          hint: '如果需要继续观看，请让房主重新邀请你。',
+        });
+      } else if (code === 4007) {
+        state.hostOnline = false;
+        showOverlay('房间人数已满', `这个房间最多同时有 ${MAX_VIEWERS_PER_ROOM} 位观众。`, {
+          showCode: false,
+          hint: '等有人离开后刷新页面再试。',
         });
       }
     },
@@ -461,6 +484,12 @@ function connect(): void {
 function handleMessage(msg: AnyMessage): void {
   switch (msg.type) {
     case 'hello':
+      // 记下服务端分配的座位号，断线重连时带回去
+      if (msg.role === 'viewer' && roomId) {
+        sessionStorage.setItem(VIEWER_ID_KEY + roomId, msg.viewerId);
+        // 同步给 Signaling，页面内的自动重连不会退回「新观众」身份
+        state.signaling?.setViewerId(msg.viewerId);
+      }
       state.hostOnline = msg.peerOnline;
       if (state.hostOnline) {
         setStat('等待画面', 'warn');
@@ -489,6 +518,20 @@ function handleMessage(msg: AnyMessage): void {
       showOverlay('房主已离开', '房间还在，等房主重新开播就会自动恢复', {
         showCode: false,
         hint: '页面会保持连接，不需要刷新。',
+      });
+      break;
+
+    case 'viewer-kicked':
+      state.hostOnline = false;
+      closeLink('media');
+      closeLink('voice');
+      closeLink('camera');
+      setStat('已被移出房间', 'bad');
+      // 主动关掉，确保没有任何自动重连；服务端随后也会用 4006 关闭连接
+      state.signaling?.close();
+      showOverlay('你已被移出房间', '房主把你移出了这个房间，页面不会自动重连。', {
+        showCode: false,
+        hint: '如果需要继续观看，请让房主重新邀请你。',
       });
       break;
 
@@ -539,52 +582,32 @@ function handleMessage(msg: AnyMessage): void {
 
 // ---------------------------------------------------------------- 全屏
 
-async function toggleFullscreen(): Promise<void> {
-  const video = els.video as HTMLVideoElement & { webkitEnterFullscreen?: () => void };
-  const doc = document as Document & { webkitExitFullscreen?: () => Promise<void> };
-
-  try {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen();
-      return;
-    }
-    if (document.documentElement.requestFullscreen) {
-      await document.documentElement.requestFullscreen();
-      return;
-    }
-    // iOS Safari 不支持元素全屏，只能对 video 本身全屏
-    video.webkitEnterFullscreen?.();
-  } catch (err) {
-    console.warn('全屏失败', err);
-  }
+let landscapeRequested = false;
+function updateViewport(): void {
+  const v = window.visualViewport;
+  document.body.classList.toggle('forced-landscape', landscapeRequested && window.innerHeight > window.innerWidth && !document.body.classList.contains('composing'));
+  els.stage.style.setProperty('--view-width', `${v?.width ?? window.innerWidth}px`);
+  els.stage.style.setProperty('--view-height', `${v?.height ?? window.innerHeight}px`);
+  els.stage.style.setProperty('--view-top', `${v?.offsetTop ?? 0}px`);
+  els.pbLandscape.setAttribute('aria-pressed', String(landscapeRequested));
+  window.dispatchEvent(new Event('stagechange'));
 }
-
-/**
- * 横屏播放。两步：先全屏（横屏锁定只在全屏下被允许），再锁方向。
- * iOS Safari 没有 screen.orientation.lock，只能提示用户手动转。
- */
+async function toggleFullscreen(): Promise<void> {
+  if (document.fullscreenElement) { await document.exitFullscreen(); return; }
+  if (document.body.classList.contains('immersive')) { document.body.classList.remove('immersive'); return; }
+  document.body.classList.add('immersive');
+  try { if (els.stage.requestFullscreen) await els.stage.requestFullscreen(); else toast('网页沉浸模式：Safari 地址栏由系统控制'); }
+  catch { toast('使用网页沉浸模式，保留弹幕和互动'); }
+}
 async function enterLandscape(): Promise<void> {
+  landscapeRequested = !landscapeRequested; updateViewport();
+  if (!landscapeRequested) { screen.orientation?.unlock?.(); return; }
   try {
-    if (!document.fullscreenElement) {
-      const request = document.documentElement.requestFullscreen?.bind(document.documentElement);
-      if (request) await request();
-      else (els.video as HTMLVideoElement & { webkitEnterFullscreen?: () => void }).webkitEnterFullscreen?.();
-    }
-  } catch {
-    /* iOS 上元素全屏可能被拒，继续尝试锁方向 */
-  }
-
-  try {
+    if (els.stage.requestFullscreen && !document.fullscreenElement) await els.stage.requestFullscreen();
     const orientation = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> };
-    if (typeof orientation?.lock === 'function') {
-      await orientation.lock('landscape');
-      toast('已切到横屏，摇一下手机或按返回可解除', 4000);
-      return;
-    }
-    throw new Error('no orientation lock');
-  } catch {
-    toast('这个浏览器不能自动转横屏，请把手机横过来', 5000);
-  }
+    await orientation?.lock?.('landscape');
+  } catch { /* iOS 使用网页横向舞台 */ }
+  updateViewport();
 }
 
 // ---------------------------------------------------------------- 启动
@@ -723,7 +746,6 @@ async function init(): Promise<void> {
     void submitPassword();
   });
 
-  if (await checkRoomPassword()) return;
 
   els.volumeBtn.addEventListener('click', () => {
     els.volumePanel.classList.toggle('hidden');
@@ -734,10 +756,10 @@ async function init(): Promise<void> {
   applyVolume(Number(localStorage.getItem(VOLUME_KEY) ?? '1'));
 
   els.chatToggle.addEventListener('click', () => {
-    const nowHidden = els.chatPanel.classList.toggle('hidden');
-    if (!nowHidden) chat?.focusInput();
+    els.chatPanel.classList.remove("quick-compose");
+    els.chatPanel.classList.toggle("hidden");
   });
-  els.chatClose.addEventListener('click', () => els.chatPanel.classList.add('hidden'));
+  els.chatClose.addEventListener('click', () => { els.chatInput.blur(); els.chatPanel.classList.add('hidden'); });
 
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
@@ -820,6 +842,17 @@ async function init(): Promise<void> {
     cameraLocalVideo: els.pipLocal.videoWidth,
     cameraRemoteVideo: els.pipRemote.videoWidth,
   });
+  updateViewport();
+  window.visualViewport?.addEventListener('resize', updateViewport);
+  window.visualViewport?.addEventListener('scroll', updateViewport);
+  window.addEventListener('resize', updateViewport);
+  els.chatInput.addEventListener('focus', () => { document.body.classList.add('composing'); updateViewport(); });
+  els.chatInput.addEventListener('blur', () => { document.body.classList.remove('composing'); updateViewport(); });
+  els.quickSend.addEventListener('click', () => { els.chatPanel.classList.remove('hidden'); els.chatPanel.classList.add('quick-compose'); chat?.focusInput(); });
+  let token: string | null = null;
+  try { token = sessionStorage.getItem('looklook.token.' + roomId); } catch { /* storage unavailable */ }
+  if (token) { state.token = token; startConnection(); } else await checkRoomPassword();
+
 }
 
 void init();

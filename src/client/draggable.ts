@@ -1,175 +1,75 @@
-/**
- * 让一个绝对定位的元素可以拖动，并始终留在视口内。
- *
- * 关键点：元素默认是用 right/bottom 锚定的（贴右下角），拖动时要先算出当前的
- * 实际位置，改写成 left/top 锚定，否则一拖就会跳。所以第一次按下时会 detach()。
- */
-
+/** 页面内小窗：坐标始终相对容器，支持 iPhone CSS 横向舞台。 */
 const MARGIN = 8;
-const MIN_PIP = 96;
-const MAX_PIP = 560;
+export interface ResizeOptions { storageKey?: string; min?: number; max?: number }
+export interface DraggableOptions { onDrop?: (left: number, top: number) => void }
 
-export interface ResizeOptions {
-  storageKey?: string;
-  min?: number;
-  max?: number;
-}
-
-/**
- * 给元素右下角挂一个缩放手柄。
- *
- * 元素本身用 aspect-ratio 撑高度，所以这里只改 width 就够了。
- * CSS 里 .pip-slot 有 max-width，放大时要显式解除，否则拖不动。
- */
-export function makeResizable(el: HTMLElement, options: ResizeOptions = {}): void {
-  const min = options.min ?? MIN_PIP;
-  const max = options.max ?? MAX_PIP;
-
-  const handle = document.createElement('div');
-  handle.className = 'pip-resize';
-  handle.setAttribute('aria-hidden', 'true');
-  el.appendChild(handle);
-
-  const clamp = (value: number): number =>
-    Math.min(Math.max(value, min), Math.min(max, window.innerWidth - 24));
-
-  // 恢复上次的大小
-  if (options.storageKey) {
-    const saved = Number.parseFloat(localStorage.getItem(options.storageKey) ?? '');
-    if (Number.isFinite(saved) && saved > 0) {
-      el.style.width = `${clamp(saved)}px`;
-      el.style.maxWidth = 'none';
-    }
+function bounds(el: HTMLElement): HTMLElement { return el.offsetParent as HTMLElement ?? el.parentElement!; }
+function point(el: HTMLElement, event: PointerEvent): { x: number; y: number } {
+  const parent = bounds(el), rect = parent.getBoundingClientRect();
+  if (document.body.classList.contains('forced-landscape') && parent.closest('#watch-stage')) {
+    return { x: event.clientY - rect.top, y: rect.right - event.clientX };
   }
-
-  let resizing = false;
-  let pointerId = -1;
-  let startX = 0;
-  let startWidth = 0;
-
-  handle.addEventListener('pointerdown', (event: PointerEvent) => {
-    // 不要冒泡给拖动逻辑，否则一按就跟着跑
-    event.stopPropagation();
-    event.preventDefault();
-
-    resizing = true;
-    pointerId = event.pointerId;
-    startX = event.clientX;
-    startWidth = el.offsetWidth;
-    handle.setPointerCapture(event.pointerId);
-    el.classList.add('is-resizing');
-  });
-
-  handle.addEventListener('pointermove', (event: PointerEvent) => {
-    if (!resizing || event.pointerId !== pointerId) return;
-    const next = clamp(startWidth + (event.clientX - startX));
-    el.style.width = `${next}px`;
-    el.style.maxWidth = 'none';
-  });
-
-  const finish = (event: PointerEvent): void => {
-    if (!resizing || event.pointerId !== pointerId) return;
-    resizing = false;
-    pointerId = -1;
-    el.classList.remove('is-resizing');
-    try {
-      handle.releasePointerCapture(event.pointerId);
-    } catch {
-      /* 已经释放 */
-    }
-    if (options.storageKey) {
-      localStorage.setItem(options.storageKey, String(Math.round(el.offsetWidth)));
-    }
-  };
-
-  handle.addEventListener('pointerup', finish);
-  handle.addEventListener('pointercancel', finish);
-
-  // 旋转屏幕后可能超出视口，收回来
-  window.addEventListener('resize', () => {
-    if (!el.style.width) return;
-    el.style.width = `${clamp(el.offsetWidth)}px`;
-  });
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
-
-export interface DraggableOptions {
-  /** 拖动结束后回调（用于持久化或调整别的元素） */
-  onDrop?: (left: number, top: number) => void;
+function clamp(value: number, min: number, max: number): number { return Math.max(min, Math.min(value, Math.max(min, max))); }
+function fit(el: HTMLElement): void {
+  const parent = bounds(el);
+  if (!parent.clientWidth || !parent.clientHeight || !el.offsetWidth) return;
+  if (el.style.width) el.style.width = `${Math.min(el.offsetWidth, parent.clientWidth - 16, (parent.clientHeight - 16) * 4 / 3)}px`;
+  if (el.classList.contains('is-detached')) {
+    el.style.left = `${clamp(parseFloat(el.style.left) || 0, MARGIN, parent.clientWidth - el.offsetWidth - MARGIN)}px`;
+    el.style.top = `${clamp(parseFloat(el.style.top) || 0, MARGIN, parent.clientHeight - el.offsetHeight - MARGIN)}px`;
+  }
 }
-
 export function makeDraggable(el: HTMLElement, options: DraggableOptions = {}): void {
-  let dragging = false;
-  let pointerId = -1;
-  let startX = 0;
-  let startY = 0;
-  let originLeft = 0;
-  let originTop = 0;
-
-  const clamp = (value: number, min: number, max: number): number =>
-    Math.min(Math.max(value, min), Math.max(min, max));
-
-  function detachTo(rect: DOMRect): void {
-    el.style.left = `${rect.left}px`;
-    el.style.top = `${rect.top}px`;
-    el.style.right = 'auto';
-    el.style.bottom = 'auto';
-    el.classList.add('is-detached');
-  }
-
-  el.addEventListener('pointerdown', (event: PointerEvent) => {
-    // 点到按钮上就别拖了
-    if ((event.target as HTMLElement).closest('button')) return;
-    if (event.button !== 0 && event.pointerType === 'mouse') return;
-
-    detachTo(el.getBoundingClientRect());
-
-    dragging = true;
-    pointerId = event.pointerId;
-    startX = event.clientX;
-    startY = event.clientY;
-    originLeft = Number.parseFloat(el.style.left) || 0;
-    originTop = Number.parseFloat(el.style.top) || 0;
-
-    el.classList.add('is-dragging');
-    el.setPointerCapture(event.pointerId);
-    event.preventDefault();
+  let active = -1, start = { x: 0, y: 0 }, left = 0, top = 0;
+  el.addEventListener('pointerdown', (event) => {
+    if ((event.target as HTMLElement).closest('button, .pip-resize') || (event.pointerType === 'mouse' && event.button !== 0)) return;
+    start = point(el, event); left = el.offsetLeft; top = el.offsetTop;
+    el.style.left = `${left}px`; el.style.top = `${top}px`; el.style.right = 'auto'; el.style.bottom = 'auto';
+    el.classList.add('is-detached', 'is-dragging'); active = event.pointerId;
+    el.setPointerCapture(active); event.preventDefault();
   });
-
-  el.addEventListener('pointermove', (event: PointerEvent) => {
-    if (!dragging || event.pointerId !== pointerId) return;
-
-    const maxLeft = window.innerWidth - el.offsetWidth - MARGIN;
-    const maxTop = window.innerHeight - el.offsetHeight - MARGIN;
-
-    const left = clamp(originLeft + (event.clientX - startX), MARGIN, maxLeft);
-    const top = clamp(originTop + (event.clientY - startY), MARGIN, maxTop);
-
-    el.style.left = `${left}px`;
-    el.style.top = `${top}px`;
+  el.addEventListener('pointermove', (event) => {
+    if (event.pointerId !== active) return;
+    const p = point(el, event), parent = bounds(el);
+    el.style.left = `${clamp(left + p.x - start.x, MARGIN, parent.clientWidth - el.offsetWidth - MARGIN)}px`;
+    el.style.top = `${clamp(top + p.y - start.y, MARGIN, parent.clientHeight - el.offsetHeight - MARGIN)}px`;
   });
-
   const finish = (event: PointerEvent): void => {
-    if (!dragging || event.pointerId !== pointerId) return;
-    dragging = false;
-    pointerId = -1;
-    el.classList.remove('is-dragging');
-    try {
-      el.releasePointerCapture(event.pointerId);
-    } catch {
-      /* 已经释放了 */
-    }
-    options.onDrop?.(Number.parseFloat(el.style.left) || 0, Number.parseFloat(el.style.top) || 0);
+    if (event.pointerId !== active) return;
+    active = -1; el.classList.remove('is-dragging');
+    if (el.hasPointerCapture(event.pointerId)) el.releasePointerCapture(event.pointerId);
+    options.onDrop?.(el.offsetLeft, el.offsetTop);
   };
-
-  el.addEventListener('pointerup', finish);
-  el.addEventListener('pointercancel', finish);
-
-  // 视口变化（旋转、全屏切换）后把元素拉回可视范围
-  window.addEventListener('resize', () => {
-    if (!el.classList.contains('is-detached')) return;
-    const maxLeft = window.innerWidth - el.offsetWidth - MARGIN;
-    const maxTop = window.innerHeight - el.offsetHeight - MARGIN;
-    el.style.left = `${clamp(Number.parseFloat(el.style.left) || 0, MARGIN, maxLeft)}px`;
-    el.style.top = `${clamp(Number.parseFloat(el.style.top) || 0, MARGIN, maxTop)}px`;
+  el.addEventListener('pointerup', finish); el.addEventListener('pointercancel', finish);
+  window.addEventListener('resize', () => fit(el)); window.addEventListener('stagechange', () => fit(el));
+}
+export function makeResizable(el: HTMLElement, options: ResizeOptions = {}): void {
+  const handle = document.createElement('div'); handle.className = 'pip-resize'; handle.setAttribute('aria-hidden', 'true'); el.appendChild(handle);
+  const constrain = (width: number): number => {
+    const parent = bounds(el);
+    return clamp(width, options.min ?? 76, Math.min(options.max ?? 400, parent.clientWidth - 16, (parent.clientHeight - 16) * 4 / 3));
+  };
+  try {
+    const saved = Number(localStorage.getItem(options.storageKey ?? ''));
+    if (saved > 0) { el.style.width = `${saved}px`; el.style.maxWidth = 'none'; }
+  } catch { /* 存储不可用不影响操作 */ }
+  let active = -1, start = 0, width = 0;
+  handle.addEventListener('pointerdown', (event) => {
+    event.stopPropagation(); event.preventDefault(); active = event.pointerId; start = point(el, event).x; width = el.offsetWidth;
+    handle.setPointerCapture(active); el.classList.add('is-resizing');
   });
+  handle.addEventListener('pointermove', (event) => {
+    if (event.pointerId !== active) return;
+    el.style.width = `${constrain(width + point(el, event).x - start)}px`; el.style.maxWidth = 'none'; fit(el);
+  });
+  const finish = (event: PointerEvent): void => {
+    if (event.pointerId !== active) return;
+    active = -1; el.classList.remove('is-resizing');
+    if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+    try { if (options.storageKey) localStorage.setItem(options.storageKey, String(el.offsetWidth)); } catch { /* 可选持久化 */ }
+  };
+  handle.addEventListener('pointerup', finish); handle.addEventListener('pointercancel', finish);
+  window.addEventListener('resize', () => fit(el)); window.addEventListener('stagechange', () => fit(el));
 }

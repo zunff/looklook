@@ -1,13 +1,44 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import {
+  readFileSync,
+  mkdirSync,
+  writeFileSync,
+  chmodSync,
+  openSync,
+  closeSync,
+  fsyncSync,
+  renameSync,
+  unlinkSync,
+} from 'node:fs';
 import { join, extname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 
+import { isSignalMessage } from '../shared/protocol.js';
 import type { IceServerConfig, Role } from '../shared/protocol.js';
+
+// Wire-compatible with the multi-viewer protocol; no new shared exports required.
+const MAX_VIEWERS_PER_ROOM = 4;
+const CloseCode = {
+  badRole: 4000,
+  replaced: 4002,
+  badHostKey: 4003,
+  roomNotFound: 4004,
+  needUnlock: 4005,
+  kicked: 4006,
+  roomFull: 4007,
+} as const;
+interface ViewerInfo {
+  viewerId: string;
+  joinedAt: number;
+}
+type HostCommand = { type: 'kick-viewer'; viewerId: string };
+function isHostCommand(value: unknown): value is HostCommand {
+  return typeof value === 'object' && value !== null && (value as { type?: unknown }).type === 'kick-viewer';
+}
 
 // ---------------------------------------------------------------- .env
 
@@ -45,11 +76,13 @@ const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
 const PORT = Number(process.env.PORT ?? 8080);
 const HOST = process.env.HOST ?? '0.0.0.0';
 
-/** 房间闲置多久后回收 */
-const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
-/** 空房间多久后回收 */
-const EMPTY_ROOM_TTL_MS = 60 * 60 * 1000;
-/** WebSocket 心跳间隔 */
+/**
+ * WebSocket 心跳间隔。
+ *
+ * 注意这里刻意没有「闲置回收」TTL —— 房间是永久的，只有不再被引用这件事
+ * 本身没有意义：房主可能一个月后才回来，观众也可能随时点开首页的列表。
+ * 任何「定时删房间」的逻辑都是数据丢失，不是内存优化。
+ */
 const HEARTBEAT_MS = 30_000;
 
 const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
@@ -74,22 +107,49 @@ const ICE_SERVERS = loadIceServers();
 
 // ---------------------------------------------------------------- 房间
 
-const ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz';
 const WS_OPEN = WebSocket.OPEN;
+
+/** 字段长度上限 —— 服务端是唯一的真相，前端校验只是提前反馈 */
+const ROOM_ID_MIN = 3;
+const ROOM_ID_MAX = 32;
+const ROOM_NAME_MAX = 40;
+const PASSWORD_MIN = 4;
+const PASSWORD_MAX = 128;
+/** Creation is bounded; existing rooms are never removed to make space. */
+const MAX_ROOMS = 10_000;
+
+/**
+ * 建房时的房间码规则：3–32 位，小写字母 / 数字 / 短横线，首尾必须是字母或数字
+ * （避免 `-foo`、`foo-` 这种一眼看不出边界的链接）。
+ */
+const ROOM_ID_RE = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/;
+
+/**
+ * 载入历史数据时只做形状检查。
+ * 比建房规则宽松，是为了不因为规则收紧而丢掉以前存下来的房间 ——
+ * 丢掉一个房间意味着房主永久失去它，没有任何补救手段。
+ */
+const ROOM_ID_SHAPE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+interface ViewerSession {
+  viewerId: string;
+  socket: WebSocket;
+  joinedAt: number;
+}
 
 interface Room {
   id: string;
   name: string;
   hostKey: string;
-  /** null 表示公开房间（旧的一次性房间） */
+  /**
+   * null 只会出现在历史数据里（早期创建时还不要求密码）。
+   * 现在建房必须带密码，这条分支只是为了老房间还能进得去。
+   */
   passwordHash: string | null;
   salt: string;
-  /** 固定房间：落盘、不过期、进入需要密码 */
-  persistent: boolean;
   host: WebSocket | null;
-  viewer: WebSocket | null;
+  viewers: Map<string, ViewerSession>;
   createdAt: number;
-  lastActive: number;
 }
 
 /** 落盘的字段，socket 引用不存 */
@@ -104,13 +164,6 @@ interface StoredRoom {
 
 type LiveSocket = WebSocket & { isAlive?: boolean };
 
-function newRoomId(): string {
-  const bytes = randomBytes(6);
-  let id = '';
-  for (const byte of bytes) id += ALPHABET[byte % ALPHABET.length];
-  return id;
-}
-
 const secret = (bytes = 24): string => randomBytes(bytes).toString('base64url');
 
 const rooms = new Map<string, Room>();
@@ -119,64 +172,91 @@ const rooms = new Map<string, Room>();
 
 const DATA_DIR = process.env.DATA_DIR ?? fileURLToPath(new URL('../../data/', import.meta.url));
 const ROOMS_FILE = join(DATA_DIR, 'rooms.json');
+let persistenceWritable = true;
 
 function loadPersistentRooms(): void {
   try {
     mkdirSync(DATA_DIR, { recursive: true });
     const raw = readFileSync(ROOMS_FILE, 'utf8');
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return;
+    if (!Array.isArray(parsed)) {
+      persistenceWritable = false;
+      console.warn('[rooms] rooms.json 不是数组，跳过载入（文件未改动）');
+      return;
+    }
 
+    chmodSync(ROOMS_FILE, 0o600);
+    let loaded = 0;
+    let skipped = 0;
     for (const item of parsed as StoredRoom[]) {
-      if (!item?.id || !item?.hostKey) continue;
+      // 只做「能不能用」的判断，绝不因为规则变严把老房间丢掉
+      if (
+        typeof item?.id !== 'string' ||
+        typeof item?.hostKey !== 'string' ||
+        !item.hostKey ||
+        !ROOM_ID_SHAPE.test(item.id) ||
+        rooms.has(item.id)
+      ) {
+        skipped += 1;
+        continue;
+      }
       rooms.set(item.id, {
         id: item.id,
-        name: item.name ?? item.id,
+        name: typeof item.name === 'string' && item.name ? item.name : item.id,
         hostKey: item.hostKey,
-        passwordHash: item.passwordHash ?? null,
-        salt: item.salt ?? '',
-        persistent: true,
+        passwordHash: typeof item.passwordHash === 'string' ? item.passwordHash : null,
+        salt: typeof item.salt === 'string' ? item.salt : '',
         host: null,
-        viewer: null,
-        createdAt: item.createdAt ?? Date.now(),
-        lastActive: Date.now(),
+        viewers: new Map(),
+        createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
       });
+      loaded += 1;
     }
-    console.log(`[rooms] 载入 ${parsed.length} 个固定房间`);
+    if (skipped) persistenceWritable = false;
+    console.log(`[rooms] 载入 ${loaded} 个房间${skipped ? `（跳过 ${skipped} 条无效记录）` : ''}`);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      console.warn('[rooms] 读取固定房间失败:', (err as Error).message);
+      persistenceWritable = false;
+      console.warn('[rooms] 读取固定房间失败（文件未改动）:', (err as Error).message);
     }
   }
 }
 
-let saveTimer: NodeJS.Timeout | null = null;
-
+/** Persist before acknowledging creation. Atomic replacement avoids a truncated room file. */
 function savePersistentRooms(): void {
-  if (saveTimer) return;
-  // 合并短时间内的多次写入，避免频繁落盘
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    const stored: StoredRoom[] = [];
-    for (const room of rooms.values()) {
-      if (!room.persistent) continue;
-      stored.push({
-        id: room.id,
-        name: room.name,
-        hostKey: room.hostKey,
-        passwordHash: room.passwordHash,
-        salt: room.salt,
-        createdAt: room.createdAt,
-      });
-    }
-    try {
-      mkdirSync(DATA_DIR, { recursive: true });
-      writeFileSync(ROOMS_FILE, JSON.stringify(stored, null, 2), 'utf8');
-    } catch (err) {
-      console.error('[rooms] 写入固定房间失败:', (err as Error).message);
-    }
-  }, 200);
-  saveTimer.unref?.();
+  if (!persistenceWritable) throw new Error('房间数据需要先修复，不能覆盖原文件');
+  const stored: StoredRoom[] = [...rooms.values()].map((room) => ({
+    id: room.id,
+    name: room.name,
+    hostKey: room.hostKey,
+    passwordHash: room.passwordHash,
+    salt: room.salt,
+    createdAt: room.createdAt,
+  }));
+  mkdirSync(DATA_DIR, { recursive: true });
+  const temporary = `${ROOMS_FILE}.${process.pid}.${secret(6)}.tmp`;
+  let fd: number | null = null;
+  try {
+    fd = openSync(temporary, 'wx', 0o600);
+    writeFileSync(fd, JSON.stringify(stored, null, 2), 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    renameSync(temporary, ROOMS_FILE);
+  } finally {
+    if (fd !== null) closeSync(fd);
+    try { unlinkSync(temporary); } catch { /* already renamed or never created */ }
+  }
+  // Flush the rename too where directory fsync is supported. The file itself is already synced.
+  let directory: number | null = null;
+  try {
+    directory = openSync(DATA_DIR, 'r');
+    fsyncSync(directory);
+  } catch (err) {
+    console.warn('[rooms] 目录同步不可用:', (err as Error).message);
+  } finally {
+    if (directory !== null) closeSync(directory);
+  }
 }
 
 // ---------------------------------------------------------------- 密码
@@ -186,7 +266,9 @@ function hashPassword(password: string, salt: string): string {
 }
 
 function verifyPassword(room: Room, password: string): boolean {
+  // 没有密码哈希的老房间：无法验证，按「无需密码」处理
   if (!room.passwordHash) return true;
+  if (password.length > PASSWORD_MAX) return false;
   try {
     const candidate = Buffer.from(hashPassword(password, room.salt), 'hex');
     const expected = Buffer.from(room.passwordHash, 'hex');
@@ -197,6 +279,14 @@ function verifyPassword(room: Room, password: string): boolean {
   }
 }
 
+/** 定长比较，别让 hostKey 校验变成按响应时间可猜的预言机 */
+function safeEqual(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  if (left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+
 /** 解锁成功后发的临时凭证，观众拿它连 WebSocket */
 interface UnlockToken {
   roomId: string;
@@ -204,11 +294,30 @@ interface UnlockToken {
 }
 
 const UNLOCK_TTL_MS = 24 * 60 * 60 * 1000;
+/** 凭证表上限，防止有人刷 unlock 把内存撑爆 */
+const UNLOCK_TOKEN_MAX = 5000;
 const unlockTokens = new Map<string, UnlockToken>();
+
+function pruneUnlockTokens(): void {
+  const now = Date.now();
+  for (const [token, entry] of unlockTokens) {
+    if (entry.expires <= now) unlockTokens.delete(token);
+  }
+  // 还是超上限就丢最早的一批（Map 保持插入顺序）
+  if (unlockTokens.size > UNLOCK_TOKEN_MAX) {
+    const excess = unlockTokens.size - UNLOCK_TOKEN_MAX;
+    let dropped = 0;
+    for (const token of unlockTokens.keys()) {
+      unlockTokens.delete(token);
+      if (++dropped >= excess) break;
+    }
+  }
+}
 
 function issueToken(roomId: string): string {
   const token = secret(18);
   unlockTokens.set(token, { roomId, expires: Date.now() + UNLOCK_TTL_MS });
+  pruneUnlockTokens();
   return token;
 }
 
@@ -216,37 +325,77 @@ function checkToken(token: string | null, roomId: string): boolean {
   if (!token) return false;
   const entry = unlockTokens.get(token);
   if (!entry) return false;
-  if (entry.expires < Date.now()) {
+  if (entry.expires <= Date.now()) {
     unlockTokens.delete(token);
     return false;
   }
   return entry.roomId === roomId;
 }
 
-// ---------------------------------------------------------------- 建房
+// ---------------------------------------------------------------- 限流
 
-function createRoom(): Room {
-  let id = newRoomId();
-  while (rooms.has(id)) id = newRoomId();
-  const room: Room = {
-    id,
-    name: id,
-    hostKey: secret(),
-    passwordHash: null,
-    salt: '',
-    persistent: false,
-    host: null,
-    viewer: null,
-    createdAt: Date.now(),
-    lastActive: Date.now(),
-  };
-  rooms.set(id, room);
-  return room;
+const UNLOCK_WINDOW_MS = 10 * 60 * 1000;
+const UNLOCK_MAX_FAILS = 20;
+const RATE_TABLE_MAX = 10_000;
+interface RateEntry { count: number; resetAt: number }
+const unlockFails = new Map<string, RateEntry>();
+const createAttempts = new Map<string, RateEntry>();
+
+/** Use the socket address, never a caller-controlled X-Forwarded-For header. */
+function clientIp(req: IncomingMessage): string {
+  return req.socket.remoteAddress ?? 'unknown';
 }
 
-const ROOM_ID_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
+function pruneRateTable(table: Map<string, RateEntry>): void {
+  const now = Date.now();
+  for (const [key, entry] of table) if (entry.resetAt <= now) table.delete(key);
+}
 
-function createPersistentRoom(id: string, name: string, password: string): Room {
+function rateEntry(table: Map<string, RateEntry>, key: string, windowMs: number): RateEntry | null {
+  let entry = table.get(key);
+  if (entry && entry.resetAt > Date.now()) return entry;
+  if (entry) table.delete(key);
+  if (table.size >= RATE_TABLE_MAX) pruneRateTable(table);
+  // Fail closed, rather than evicting a live limit that an attacker could then bypass.
+  if (table.size >= RATE_TABLE_MAX) return null;
+  entry = { count: 0, resetAt: Date.now() + windowMs };
+  table.set(key, entry);
+  return entry;
+}
+
+function unlockThrottled(ip: string): boolean {
+  const entry = rateEntry(unlockFails, ip, UNLOCK_WINDOW_MS);
+  return !entry || entry.count >= UNLOCK_MAX_FAILS;
+}
+
+function noteUnlockFail(ip: string): void {
+  const entry = rateEntry(unlockFails, ip, UNLOCK_WINDOW_MS);
+  if (entry) entry.count += 1;
+}
+
+function clearUnlockFails(ip: string): void {
+  unlockFails.delete(ip);
+}
+
+function creationThrottled(ip: string): boolean {
+  const entry = rateEntry(createAttempts, ip, 60 * 60 * 1000);
+  if (!entry || entry.count >= 20) return true;
+  entry.count += 1;
+  return false;
+}
+
+setInterval(() => {
+  pruneRateTable(unlockFails);
+  pruneRateTable(createAttempts);
+}, 60_000).unref();
+
+// ---------------------------------------------------------------- 建房
+
+/**
+ * 建房：一律是带密码的固定房间，落盘、永不过期。
+ * 没有「临时房间」这条路 —— 房间码就是长期链接，删了房主就找不回来了。
+ */
+function createRoom(id: string, name: string, password: string): Room {
   const salt = secret(16);
   const room: Room = {
     id,
@@ -254,27 +403,22 @@ function createPersistentRoom(id: string, name: string, password: string): Room 
     hostKey: secret(),
     passwordHash: hashPassword(password, salt),
     salt,
-    persistent: true,
     host: null,
-    viewer: null,
+    viewers: new Map(),
     createdAt: Date.now(),
-    lastActive: Date.now(),
   };
   rooms.set(id, room);
-  savePersistentRooms();
+  try {
+    savePersistentRooms();
+  } catch (err) {
+    rooms.delete(id);
+    throw err;
+  }
   return room;
 }
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [id, room] of rooms) {
-    // 固定房间永不回收
-    if (room.persistent) continue;
-    const idle = now - room.lastActive;
-    const empty = !room.host && !room.viewer;
-    if (idle > ROOM_TTL_MS || (empty && idle > EMPTY_ROOM_TTL_MS)) rooms.delete(id);
-  }
-}, 60_000).unref();
+/** 定期清掉过期的解锁凭证（只清凭证，永远不碰房间本身） */
+setInterval(pruneUnlockTokens, 10 * 60 * 1000).unref();
 
 // ---------------------------------------------------------------- 静态文件
 
@@ -321,7 +465,9 @@ function readJson(req: IncomingMessage, limit = 8 * 1024): Promise<unknown> {
     });
     req.on('end', () => {
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+        const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('JSON object required');
+        resolve(parsed);
       } catch (err) {
         reject(err);
       }
@@ -338,10 +484,23 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+/** 把用户输入的文本压成安全的一行：去掉控制字符和多余空白 */
+function cleanText(value: string, max: number): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
 // ---------------------------------------------------------------- HTTP
 
 const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-  void handleRequest(req, res);
+  handleRequest(req, res).catch((err: unknown) => {
+    console.error('[http] 处理请求时出错:', (err as Error).message);
+    if (!res.headersSent) sendJson(res, 500, { error: '服务器内部错误' });
+    else res.end();
+  });
 });
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -361,8 +520,27 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // ---- 房间列表：首页用，只暴露「能看见的东西」，不含任何凭证 ----
+  if (pathname === '/api/rooms' && req.method === 'GET') {
+    const list = [...rooms.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((room) => ({
+        id: room.id,
+        name: room.name,
+        needsPassword: !!room.passwordHash,
+        hostOnline: isOnline(room.host),
+        viewerOnline: room.viewers.size > 0,
+        viewerCount: room.viewers.size,
+        maxViewers: MAX_VIEWERS_PER_ROOM,
+        createdAt: room.createdAt,
+      }));
+    sendJson(res, 200, { rooms: list, total: list.length });
+    return;
+  }
+
+  // ---- 建房：只有这一条路，必须有密码 ----
   if (pathname === '/api/room/persistent' && req.method === 'POST') {
-    let body: { id?: string; name?: string; password?: string };
+    let body: { id?: unknown; name?: unknown; password?: unknown };
     try {
       body = (await readJson(req)) as typeof body;
     } catch {
@@ -370,78 +548,103 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const id = String(body.id ?? '').trim().toLowerCase();
-    const password = String(body.password ?? '');
-    const name = String(body.name ?? '').trim().slice(0, 40);
+    const id = typeof body.id === 'string' ? body.id.trim().toLowerCase() : '';
+    const name = typeof body.name === 'string' ? cleanText(body.name, ROOM_NAME_MAX) : '';
+    const password = typeof body.password === 'string' ? body.password : '';
 
     if (!ROOM_ID_RE.test(id)) {
-      sendJson(res, 400, { error: '房间名只能用 3–32 位小写字母、数字和短横线' });
+      sendJson(res, 400, {
+        error: `房间码要 ${ROOM_ID_MIN}–${ROOM_ID_MAX} 位，只能用 a-z、0-9 和短横线，首尾不能是短横线`,
+      });
       return;
     }
-    if (password.length < 4) {
-      sendJson(res, 400, { error: '密码至少 4 位' });
+    if (password.length < PASSWORD_MIN) {
+      sendJson(res, 400, { error: `密码至少 ${PASSWORD_MIN} 位` });
+      return;
+    }
+    if (password.length > PASSWORD_MAX) {
+      sendJson(res, 400, { error: `密码最多 ${PASSWORD_MAX} 位` });
+      return;
+    }
+    if (rooms.has(id)) {
+      sendJson(res, 409, { error: '这个房间码已经被占用了，换一个' });
       return;
     }
 
-    const existing = rooms.get(id);
-    if (existing?.persistent) {
-      sendJson(res, 409, { error: '这个房间名已经被占用了' });
+    if (!persistenceWritable) {
+      sendJson(res, 503, { error: '房间数据需要修复，暂时不能建房' });
       return;
     }
-    if (existing) {
-      sendJson(res, 409, { error: '这个房间名正好被一个临时房间占用，换一个' });
+    if (rooms.size >= MAX_ROOMS) {
+      sendJson(res, 503, { error: '房间数量已达上限，现有房间不受影响' });
       return;
     }
-
-    const room = createPersistentRoom(id, name, password);
-    console.log(`[room] persistent ${room.id} created`);
+    if (creationThrottled(clientIp(req))) {
+      sendJson(res, 429, { error: '建房太频繁，稍后再试' });
+      return;
+    }
+    const room = createRoom(id, name, password);
+    console.log(`[room] created ${room.id}（${rooms.size} 个房间）`);
     sendJson(res, 200, { roomId: room.id, hostKey: room.hostKey, name: room.name });
     return;
   }
 
-  const unlockMatch = /^\/api\/room\/([a-z0-9-]{3,32})\/unlock$/.exec(pathname);
+  // ---- 老接口：临时房间已经下线，明确告诉老客户端 ----
+  if (pathname === '/api/room') {
+    sendJson(res, 410, { error: '临时房间已经下线了，请创建带密码的固定房间' });
+    return;
+  }
+
+  const unlockMatch = /^\/api\/room\/([a-z0-9-]{1,32})\/unlock$/.exec(pathname);
   if (unlockMatch && req.method === 'POST') {
     const room = rooms.get(unlockMatch[1] ?? '');
     if (!room) {
       sendJson(res, 404, { error: '房间不存在' });
       return;
     }
-    let body: { password?: string };
+    const ip = clientIp(req);
+    if (unlockThrottled(ip)) {
+      sendJson(res, 429, { error: '密码试错次数太多，过十分钟再试' });
+      return;
+    }
+    let body: { password?: unknown };
     try {
       body = (await readJson(req)) as typeof body;
     } catch {
       sendJson(res, 400, { error: '请求体不是合法 JSON' });
       return;
     }
-    if (!verifyPassword(room, String(body.password ?? ''))) {
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!verifyPassword(room, password)) {
+      noteUnlockFail(ip);
       sendJson(res, 401, { error: '密码不对' });
       return;
     }
-    sendJson(res, 200, { token: issueToken(room.id), name: room.name });
+    clearUnlockFails(ip);
+    sendJson(res, 200, { token: issueToken(room.id), name: room.name, roomId: room.id });
     return;
   }
 
-  const infoMatch = /^\/api\/room\/([a-z0-9-]{3,32})$/.exec(pathname);
+  const infoMatch = /^\/api\/room\/([a-z0-9-]{1,32})$/.exec(pathname);
   if (infoMatch && req.method === 'GET') {
     const room = rooms.get(infoMatch[1] ?? '');
     if (!room) {
-      sendJson(res, 404, { exists: false });
+      sendJson(res, 404, { exists: false, error: '房间不存在' });
       return;
     }
     sendJson(res, 200, {
       exists: true,
       roomId: room.id,
       name: room.name,
-      persistent: room.persistent,
+      // 保留字段：老前端（watch）还在读它，现在所有房间都是固定的
+      persistent: true,
       needsPassword: !!room.passwordHash,
+      hostOnline: isOnline(room.host),
+      viewerOnline: room.viewers.size > 0,
+      viewerCount: room.viewers.size,
+      maxViewers: MAX_VIEWERS_PER_ROOM,
+      createdAt: room.createdAt,
     });
-    return;
-  }
-
-  if (pathname === '/api/room' && req.method === 'POST') {
-    const room = createRoom();
-    console.log(`[room] created ${room.id}`);
-    sendJson(res, 200, { roomId: room.id, hostKey: room.hostKey });
     return;
   }
 
@@ -474,13 +677,119 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
 // ---------------------------------------------------------------- 信令
 
-const wss = new WebSocketServer({ server, path: '/signal' });
+const wss = new WebSocketServer({ server, path: '/signal', maxPayload: 256 * 1024 });
 
 function sendTo(socket: WebSocket | null, payload: unknown): void {
   if (socket && socket.readyState === WS_OPEN) socket.send(JSON.stringify(payload));
 }
 
 const isOnline = (socket: WebSocket | null): boolean => !!socket && socket.readyState === WS_OPEN;
+
+/** 人数状态几乎每条通知都要带，抽出来免得哪条漏了 */
+function roomStatus(room: Room): { viewerCount: number; maxViewers: number } {
+  return { viewerCount: room.viewers.size, maxViewers: MAX_VIEWERS_PER_ROOM };
+}
+
+function viewerInfos(room: Room): ViewerInfo[] {
+  return [...room.viewers.values()].map(({ viewerId, joinedAt }) => ({ viewerId, joinedAt }));
+}
+
+/** 房主 → 所有观众。观众之间永远不互发，只能经由房主 */
+function broadcastToViewers(room: Room, payload: unknown): void {
+  for (const viewer of room.viewers.values()) sendTo(viewer.socket, payload);
+}
+
+/** 名单一变就把完整快照推给房主，房主不用自己拼增量 */
+function pushViewerList(room: Room): void {
+  sendTo(room.host, { type: 'viewer-list', viewers: viewerInfos(room), ...roomStatus(room) });
+}
+
+/** 房间内唯一的观众 id。不追求猜不出来，只要撞不上 */
+function newViewerId(room: Room): string {
+  let id = randomBytes(16).toString('hex');
+  while (room.viewers.has(id)) id = randomBytes(16).toString('hex');
+  return id;
+}
+
+/**
+ * 把某个观众移出房间。调用方必须先确认发送者是房主。
+ *
+ * 先删表再关 socket：close 是异步触发的，那时表里已经没有这条记录，
+ * close 处理器会跳过收尾，观众不会收到两条离线通知。
+ */
+function kickViewer(room: Room, viewerId: string, by: WebSocket): void {
+  const session = room.viewers.get(viewerId);
+  if (!session) {
+    sendTo(by, { type: 'error', reason: 'viewer-not-found' });
+    return;
+  }
+
+  room.viewers.delete(viewerId);
+
+  // 先解释再关门 —— 关掉之后就没机会说明原因了
+  sendTo(session.socket, { type: 'viewer-kicked', viewerId, ...roomStatus(room) });
+  try {
+    session.socket.close(CloseCode.kicked, 'kicked by host');
+  } catch {
+    /* 已经关了就算了 */
+  }
+
+  console.log(`[signal] viewer ${viewerId} kicked from ${room.id}`);
+  sendTo(room.host, {
+    type: 'viewer-offline',
+    viewerId,
+    joinedAt: session.joinedAt,
+    reason: 'kicked',
+    ...roomStatus(room),
+  });
+  pushViewerList(room);
+}
+
+/** 处理房主专用指令（目前只有踢人）。非房主发来的这类消息在路由里就被丢弃了 */
+function handleHostCommand(room: Room, msg: HostCommand, ws: WebSocket): void {
+  const raw: unknown = (msg as { viewerId?: unknown }).viewerId;
+  const viewerId = typeof raw === 'string' ? raw.trim() : '';
+  if (!viewerId) {
+    sendTo(ws, { type: 'error', reason: 'viewerId required' });
+    return;
+  }
+  kickViewer(room, viewerId, ws);
+}
+
+interface ViewerJoin {
+  session: ViewerSession;
+  /** true 表示带着旧 viewerId 回来，只是换了条连接，不算一次进出 */
+  resumed: boolean;
+}
+
+/**
+ * 观众进房：能复用旧 viewerId 就复用，否则分配新的；房间满了返回 'full'。
+ *
+ * 重连复用很重要 —— 网络抖一下如果算成「新人」，房主那边列表会闪，
+ * 4 个位置也容易被已经断掉的会话占着。
+ */
+function joinViewer(room: Room, ws: WebSocket, resumeId: string | null): ViewerJoin | 'full' {
+  const existing = resumeId ? room.viewers.get(resumeId) : undefined;
+
+  if (existing) {
+    if (existing.socket !== ws) {
+      // 顶掉旧连接。旧 socket 的 close 处理器会发现表里那条已经不指向自己，自动跳过
+      try {
+        existing.socket.close(CloseCode.replaced, 'replaced');
+      } catch {
+        /* 已经关了就算了 */
+      }
+      existing.socket = ws;
+    }
+    return { session: existing, resumed: true };
+  }
+
+  if (room.viewers.size >= MAX_VIEWERS_PER_ROOM) return 'full';
+
+  const session: ViewerSession = { viewerId: newViewerId(room), socket: ws, joinedAt: Date.now() };
+  room.viewers.set(session.viewerId, session);
+  return { session, resumed: false };
+}
 
 wss.on('connection', (ws: LiveSocket, req: IncomingMessage) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
@@ -489,81 +798,175 @@ wss.on('connection', (ws: LiveSocket, req: IncomingMessage) => {
   const key = url.searchParams.get('key');
 
   if (roleParam !== 'host' && roleParam !== 'viewer') {
-    ws.close(4000, 'bad role');
+    ws.close(CloseCode.badRole, 'bad role');
     return;
   }
   const role: Role = roleParam;
 
   const room = roomId ? rooms.get(roomId) : null;
   if (!room) {
-    ws.close(4004, 'room not found');
+    ws.close(CloseCode.roomNotFound, 'room not found');
     return;
   }
-  if (role === 'host' && key !== room.hostKey) {
-    ws.close(4003, 'bad host key');
+  if (role === 'host' && (!key || !safeEqual(key, room.hostKey))) {
+    ws.close(CloseCode.badHostKey, 'bad host key');
     return;
   }
   // 固定房间：观众必须先用密码换到 token 才能进
   if (role === 'viewer' && room.passwordHash) {
     const token = url.searchParams.get('token');
     if (!checkToken(token, room.id)) {
-      ws.close(4005, 'need unlock');
+      ws.close(CloseCode.needUnlock, 'need unlock');
       return;
     }
   }
 
-  // 同一角色重复连接时踢掉旧的，避免幽灵会话
-  const previous = room[role];
-  if (previous && previous !== ws) {
-    try {
-      previous.close(4002, 'replaced');
-    } catch {
-      /* 已经关了就算了 */
+  // 观众占位要在发 hello 之前算好 —— hello 里的 viewerId 就是它
+  let join: ViewerJoin | null = null;
+  if (role === 'viewer') {
+    const result = joinViewer(room, ws, url.searchParams.get('viewerId'));
+    if (result === 'full') {
+      ws.close(CloseCode.roomFull, 'room full');
+      console.log(`[signal] viewer rejected ${room.id}: room full`);
+      return;
     }
+    join = result;
   }
 
-  room[role] = ws;
-  room.lastActive = Date.now();
-
-  const peerRole: Role = role === 'host' ? 'viewer' : 'host';
-  const peer = (): WebSocket | null => room[peerRole];
 
   ws.isAlive = true;
   ws.on('pong', () => {
     ws.isAlive = true;
   });
 
-  sendTo(ws, { type: 'hello', role, roomId, peerOnline: isOnline(peer()) });
-  sendTo(peer(), { type: role === 'host' ? 'host-online' : 'viewer-online' });
+  if (role === 'host') {
+    // 房主重连时踢掉旧连接，避免幽灵会话
+    const previous = room.host;
+    if (previous && previous !== ws) {
+      try {
+        previous.close(CloseCode.replaced, 'replaced');
+      } catch {
+        /* 已经关了就算了 */
+      }
+    }
+    room.host = ws;
 
-  console.log(`[signal] ${role} joined ${roomId} (peer ${isOnline(peer()) ? 'online' : 'offline'})`);
+    sendTo(ws, {
+      type: 'hello',
+      role: 'host',
+      roomId: room.id,
+      peerOnline: room.viewers.size > 0,
+      ...roomStatus(room),
+      viewers: viewerInfos(room),
+    });
+    broadcastToViewers(room, { type: 'host-online' });
+    console.log(`[signal] host joined ${room.id} (${room.viewers.size} viewers)`);
+  } else if (join) {
+    const session = join.session;
+    sendTo(ws, {
+      type: 'hello',
+      role: 'viewer',
+      roomId: room.id,
+      viewerId: session.viewerId,
+      peerOnline: isOnline(room.host),
+      ...roomStatus(room),
+      joinedAt: session.joinedAt,
+    });
+
+    sendTo(room.host, {
+      type: 'viewer-online',
+      viewerId: session.viewerId,
+      joinedAt: session.joinedAt,
+      ...roomStatus(room),
+    });
+    console.log(`[signal] viewer ${session.viewerId} ${join.resumed ? 'resumed' : 'joined'} ${room.id} (${room.viewers.size} viewers)`);
+    pushViewerList(room);
+  }
 
   ws.on('message', (data: Buffer | ArrayBuffer | Buffer[]) => {
-    room.lastActive = Date.now();
+    if (role === 'host' && room.host !== ws) return;
+    if (role === 'viewer') {
+      const session = join?.session;
+      if (!session || room.viewers.get(session.viewerId) !== session || session.socket !== ws) return;
+    }
     let msg: unknown;
     try {
       msg = JSON.parse(String(data));
     } catch {
       return;
     }
-    const type = (msg as { type?: unknown } | null)?.type;
+    if (typeof msg !== 'object' || msg === null) return;
+    const type = (msg as { type?: unknown }).type;
     if (typeof type !== 'string') return;
 
     if (type === 'ping') {
       sendTo(ws, { type: 'pong', t: (msg as { t?: number }).t });
       return;
     }
-    // 其余一律原样转给对端 —— 服务端不解析 SDP，也不该关心有几个通道
-    sendTo(peer(), msg);
+
+    if (role === 'host') {
+      // 服务端自己处理，不转发：踢人指令只有房主发的才算数
+      if (isHostCommand(msg)) {
+        handleHostCommand(room, msg, ws);
+        return;
+      }
+      if (!isSignalMessage(msg)) return;
+      // 房主的信令默认广播给所有观众；带了 to 就只发给指定观众
+      // （多观众时 SDP 必须点对点，否则 A 的 answer 会把 B 搞崩）
+      const to = (msg as { to?: unknown }).to;
+      if (typeof to === 'string' && to.length > 0) {
+        const target = room.viewers.get(to);
+        if (!target) {
+          sendTo(ws, { type: 'error', reason: 'viewer-not-found' });
+          return;
+        }
+        sendTo(target.socket, msg);
+        return;
+      }
+      broadcastToViewers(room, msg);
+      return;
+    }
+
+    // 房主指令只有房主能发；观众发过来直接拒掉，也不要转给房主
+    if (isHostCommand(msg)) {
+      sendTo(ws, { type: 'error', reason: 'host-only' });
+      return;
+    }
+
+    if (!isSignalMessage(msg)) return;
+    // 观众的只能发给房主，永远不发给别的观众；
+    // 顺手盖上 from（覆盖客户端自带的值，防止冒充），房主才知道这条是谁的
+    const from = join?.session.viewerId;
+    if (!from) return;
+    sendTo(room.host, { ...msg, from });
   });
 
   ws.on('close', () => {
-    if (room[role] === ws) {
-      room[role] = null;
-      room.lastActive = Date.now();
-      sendTo(peer(), { type: role === 'host' ? 'host-offline' : 'viewer-offline' });
-      console.log(`[signal] ${role} left ${roomId}`);
+
+    if (role === 'host') {
+      if (room.host === ws) {
+        room.host = null;
+        broadcastToViewers(room, { type: 'host-offline' });
+        console.log(`[signal] host left ${room.id}`);
+      }
+      return;
     }
+
+    // 被顶替 / 被踢的会话，表里那条记录已经不指向自己了，
+    // 收尾由当时的人做（顶替时不该给房主闪一条离线通知）
+    const session = join?.session;
+    if (!session || room.viewers.get(session.viewerId) !== session || session.socket !== ws) return;
+
+    room.viewers.delete(session.viewerId);
+    sendTo(room.host, {
+      type: 'viewer-offline',
+      viewerId: session.viewerId,
+      joinedAt: session.joinedAt,
+      reason: 'left',
+      ...roomStatus(room),
+    });
+    pushViewerList(room);
+    console.log(`[signal] viewer ${session.viewerId} left ${room.id} (${room.viewers.size} viewers)`);
   });
 
   ws.on('error', () => {
@@ -599,8 +1002,10 @@ server.listen(PORT, HOST, () => {
   const hasTurn = ICE_SERVERS.some((s) => String(s.urls).includes('turn:'));
   console.log('');
   console.log(`  looklook 已启动  (${HOST}:${PORT})`);
+  console.log(`  → 首页    http://localhost:${PORT}/  （列出全部房间，可按名称/房间码搜索）`);
   console.log(`  → 房主端  http://localhost:${PORT}/host`);
   console.log(`  → 观众端  http://localhost:${PORT}/w/<房间码>`);
+  console.log(`  → 房间    ${rooms.size} 个，数据文件 ${ROOMS_FILE}（房间永不过期）`);
   console.log(
     `  → ICE    ${ICE_SERVERS.length} 个服务器${hasTurn ? '（含 TURN）' : '（仅 STUN，跨网失败率会偏高）'}`,
   );

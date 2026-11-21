@@ -7,8 +7,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>观看 · looklook</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/watch.css" />
 </head>
 <body class="watching">
+  <main id="watch-stage">
   <div class="player-shell">
     <!-- 不要用原生 controls：手机上点全屏会交给系统播放器，
          我们的弹幕和按钮全部消失。控制条自己做。 -->
@@ -36,6 +38,7 @@
     <span class="pill" id="stat-pill">—</span>
     <span class="pill" id="voice-pill">语音未开启</span>
     <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+    <button class="btn icon hidden" id="resume-voice" title="点击恢复对方语音" aria-label="点击恢复对方语音">🔈</button>
     <button class="btn icon" id="mic-btn" title="开麦">🎤</button>
     <button class="btn icon hidden" id="pip-toggle" title="显示对方摄像头">👁</button>
     <button class="btn icon" id="volume-btn" title="对方音量">🔊</button>
@@ -44,7 +47,8 @@
   </div>
 
   <div class="play-bar" id="play-bar">
-    <button class="pb-btn" id="pb-play" title="播放/暂停">⏸</button>
+    <button class="pb-compose" id="quick-send" title="发送弹幕">发弹幕…</button>
+    <button class="pb-btn" id="pb-play" title="暂停共享画面（语音继续）">⏸</button>
     <label class="pb-toggle"><input type="checkbox" id="pb-danmaku" checked /><span>弹幕</span></label>
     <span class="pb-status" id="pb-status"></span>
     <button class="pb-btn" id="pb-landscape" title="横屏">↻</button>
@@ -54,7 +58,7 @@
   <section class="chat-panel hidden" id="chat-panel">
     <header class="chat-head">
       <span class="chat-title">聊天</span>
-      <label class="danmaku-toggle" title="开启后消息会飘过画面">
+      <label class="danmaku-toggle" title="只控制你是否看到弹幕">
         <input type="checkbox" id="danmaku-toggle" checked />
         <span>弹幕</span>
       </label>
@@ -64,6 +68,7 @@
       <p class="chat-empty" id="chat-empty">还没有消息，说点什么吧</p>
     </div>
     <form class="chat-form" id="chat-form">
+      <label class="send-mode"><input type="checkbox" id="send-danmaku" checked />发送为弹幕</label>
       <button type="button" class="emoji-toggle" id="emoji-toggle" title="表情">😊</button>
       <input type="text" id="chat-input" placeholder="说点什么…" maxlength="300" autocomplete="off" />
       <button type="submit" class="btn small primary">发送</button>
@@ -96,6 +101,7 @@
     <span class="volume-value" id="volume-value">100%</span>
   </div>
 
+  </main>
   <script type="module" src="/client/watch.js"></script>
 </body>
 </html>

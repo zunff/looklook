@@ -1,12 +1,13 @@
-import type { AnyMessage, Role, SignalMessage } from '../shared/protocol.js';
+import type { AnyMessage, ClientMessage, Role, SignalMessage } from '../shared/protocol.js';
 import { isSignalMessage } from '../shared/protocol.js';
 import type { PillKind } from './ui.js';
 
 /**
  * 服务端主动断开时用的 close code。
  *
- * 4002（被同角色的另一个连接顶掉）尤其不能重连 —— 否则两个设备会互相抢占
- * 观众位，无限踢来踢去。
+ * 4002（被同一角色的另一个连接顶掉）尤其不能重连 —— 否则两个设备会互相抢占
+ * 观众位，无限踢来踢去。4006（被房主踢了）/ 4007（房间已满）同理：
+ * 自动重连只会立刻再被拒一次。
  */
 const FATAL_CODES: Record<number, string> = {
   4000: '请求参数不对',
@@ -14,6 +15,8 @@ const FATAL_CODES: Record<number, string> = {
   4003: '房间凭证失效',
   4004: '房间不存在或已过期',
   4005: '需要房间密码',
+  4006: '你已被房主移出房间',
+  4007: '房间人数已满',
 };
 
 export interface SignalingOptions {
@@ -22,6 +25,8 @@ export interface SignalingOptions {
   hostKey?: string;
   /** 固定房间的解锁凭证（观众用） */
   token?: string;
+  /** 服务端分配过的观众 id，重连时带上可以复用自己上一次的座位 */
+  viewerId?: string;
   onMessage: (msg: AnyMessage) => void;
   onOpen?: () => void;
   onClose?: (code: number) => void;
@@ -43,6 +48,11 @@ export class Signaling {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
+  /** hello 里拿到服务端分配的 viewerId 后同步进来，断线重连才能复用同一个座位 */
+  setViewerId(viewerId: string): void {
+    this.opts.viewerId = viewerId;
+  }
+
   connect(): void {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
@@ -52,6 +62,7 @@ export class Signaling {
     const params = new URLSearchParams({ room: this.opts.roomId, role: this.opts.role });
     if (this.opts.hostKey) params.set('key', this.opts.hostKey);
     if (this.opts.token) params.set('token', this.opts.token);
+    if (this.opts.viewerId) params.set('viewerId', this.opts.viewerId);
 
     this.opts.onStatus?.('信令连接中', 'warn');
 
@@ -100,7 +111,7 @@ export class Signaling {
     };
   }
 
-  send(msg: SignalMessage): void {
+  send(msg: ClientMessage): void {
     if (this.isOpen) this.ws?.send(JSON.stringify(msg));
   }
 

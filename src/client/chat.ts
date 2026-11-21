@@ -22,6 +22,7 @@ export interface ChatOptions {
   /** 空列表时显示的占位 */
   emptyEl?: HTMLElement | null;
   onSend: (text: string, useDanmaku: boolean) => void;
+  canSend?: () => boolean;
 }
 
 const MAX_LENGTH = 300;
@@ -106,7 +107,7 @@ export class Chat {
 
   private submit(): void {
     const text = this.opts.inputEl.value.trim().slice(0, MAX_LENGTH);
-    if (!text) return;
+    if (!text || this.opts.canSend?.() === false) return;
 
     this.push({ text, mine: true, at: Date.now() });
     this.opts.onSend(text, this.opts.danmakuCheckbox.checked);
@@ -203,6 +204,7 @@ export class Chat {
 /** 弹幕：从右往左飘过画面 */
 export class Danmaku {
   private readonly layer: HTMLElement;
+  private laneUntil: number[] = [];
 
   constructor(layer: HTMLElement) {
     this.layer = layer;
@@ -214,29 +216,28 @@ export class Danmaku {
 
   setEnabled(on: boolean): void {
     this.layer.classList.toggle('hidden', !on);
+    if (!on) { this.layer.replaceChildren(); this.laneUntil = []; }
   }
 
   spawn(text: string, small = false): void {
-    if (!this.enabled) return;
-
+    if (!this.enabled || !this.layer.clientWidth || !this.layer.clientHeight) return;
+    const lanes = Math.max(1, Math.floor(this.layer.clientHeight * 0.65 / 34));
+    const now = performance.now();
+    const lane = Array.from({ length: lanes }, (_, i) => i).find((i) => (this.laneUntil[i] ?? 0) <= now);
+    if (lane === undefined) return; // 不让密集消息互相覆盖，完整消息仍留在聊天记录。
     const el = document.createElement('span');
     el.className = 'danmaku' + (small ? ' small' : '');
-    el.textContent = text;
-
-    const lanes = Math.max(3, Math.floor(this.layer.clientHeight / 44));
-    const lane = Math.floor(Math.random() * lanes);
-    el.style.top = `${8 + lane * 44}px`;
-
-    // 长文本飘得快一点，避免同屏堆太多
-    const duration = Math.min(16000, 7000 + text.length * 220);
-    el.style.animationDuration = `${duration}ms`;
-
+    el.textContent = String(text).slice(0, 100);
+    el.style.top = `${8 + lane * 34}px`;
     this.layer.appendChild(el);
-    el.addEventListener('animationend', () => el.remove());
-
-    // 防止极端情况下元素堆积
-    if (this.layer.childElementCount > 40) {
-      this.layer.firstElementChild?.remove();
-    }
+    const distance = this.layer.clientWidth + el.offsetWidth;
+    const duration = distance / 90 * 1000; // 恒定像素速度，后面的弹幕不会追尾。
+    el.style.setProperty('--danmaku-distance', `${-distance}px`);
+    el.style.animationDuration = `${duration}ms`;
+    this.laneUntil[lane] = now + (el.offsetWidth + 36) / 90 * 1000;
+    const remove = (): void => { el.remove(); };
+    el.addEventListener('animationend', remove, { once: true });
+    window.setTimeout(remove, duration + 1000); // reduced-motion 下也能清理。
+    if (this.layer.childElementCount > 40) this.layer.firstElementChild?.remove();
   }
 }

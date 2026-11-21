@@ -12,7 +12,8 @@ import { PeerLink } from './rtc.js';
 import type { PeerStats } from './rtc.js';
 import { Signaling } from './signaling.js';
 import { must, setPill, toast, formatBitrate, canCaptureMic } from './ui.js';
-import type { AnyMessage, Channel, IceServerConfig, SignalMessage } from '../shared/protocol.js';
+import type { AnyMessage, Channel, IceServerConfig, SignalMessage, ViewerInfo } from '../shared/protocol.js';
+import { MAX_VIEWERS_PER_ROOM } from '../shared/protocol.js';
 
 const STORAGE_KEY = 'looklook.host';
 
@@ -60,6 +61,9 @@ const els = {
   statRtt: must('#stat-rtt'),
   statLoss: must('#stat-loss'),
   viewerPreview: must('#viewer-preview'),
+  viewerList: must('#viewer-list'),
+  viewerCount: must('#viewer-count'),
+  viewerEmpty: must('#viewer-empty'),
   unsupported: must('#capture-unsupported'),
   unsupportedTitle: must('#capture-unsupported-title'),
   unsupportedBody: must('#capture-unsupported-body'),
@@ -71,15 +75,24 @@ const els = {
   audioWarningFix: must<HTMLButtonElement>('#audio-warning-fix'),
 };
 
+/** 一个观众拥有的三条独立连接。观众离开时整组关掉 */
+interface ViewerLinks {
+  media: PeerLink | null;
+  voice: PeerLink | null;
+  camera: PeerLink | null;
+}
+
 const state = {
   roomId: null as string | null,
   hostKey: null as string | null,
   iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] as IceServerConfig[],
   signaling: null as Signaling | null,
   stream: null as MediaStream | null,
-  mediaLink: null as PeerLink | null,
-  voiceLink: null as PeerLink | null,
-  cameraLink: null as PeerLink | null,
+  /** viewerId → 这个观众的三条连接。多观众时每条 SDP 都必须点对点 */
+  viewerLinks: new Map<string, ViewerLinks>(),
+  /** 当前房间里的观众名单（服务端的 viewer-list / hello.viewers） */
+  viewers: [] as ViewerInfo[],
+  maxViewers: MAX_VIEWERS_PER_ROOM,
   mic: new Mic(),
   camera: new Camera(),
   peerOnline: false,
@@ -93,6 +106,10 @@ const state = {
   captureBlocked: false,
   capability: detectCaptureCapability(),
 };
+
+/** 房主的语音/摄像头画面同一时间只能显示一个观众，记住来源方便清理 */
+let remoteVoiceViewerId: string | null = null;
+let remoteCameraViewerId: string | null = null;
 
 // ---------------------------------------------------------------- 聊天
 
@@ -284,11 +301,14 @@ async function startCapture(): Promise<void> {
   state.silentSince = 0;
   applyCaptureDiagnosis(stream);
 
-  if (state.peerOnline) openMediaLink();
+  for (const viewerId of state.viewerLinks.keys()) openMediaLink(viewerId);
 }
 
 function stopCapture(reason = '已停止共享'): void {
-  state.signaling?.send({ type: 'bye', channel: 'media' });
+  // bye 必须点对点：广播出去会让所有观众都关掉画面，但正常情况下他们本来就都要关
+  for (const [viewerId, links] of state.viewerLinks) {
+    if (links.media) state.signaling?.send({ type: 'bye', channel: 'media', to: viewerId });
+  }
 
   state.stream?.getTracks().forEach((t) => t.stop());
   state.stream = null;
@@ -306,18 +326,24 @@ function stopCapture(reason = '已停止共享'): void {
   els.sharedState.textContent = '—';
   els.sharedLevel.style.setProperty('--level', '0');
 
-  closeLink('media');
+  closeAllLinks('media');
   resetMediaStats();
   if (reason) toast(reason);
 }
 
 // ---------------------------------------------------------------- 通道
 
+/** 广播（聊天 / 语音状态 / 摄像头状态）：服务端会发给所有观众 */
 function sendSignal(msg: SignalMessage): void {
   state.signaling?.send(msg);
 }
 
-function newLink(channel: Channel): PeerLink {
+/** 点对点信令（offer / answer / ICE / renegotiate / bye）：只发给一个观众 */
+function sendTo(viewerId: string, msg: SignalMessage): void {
+  state.signaling?.send({ ...msg, to: viewerId });
+}
+
+function newLink(channel: Channel, viewerId: string): PeerLink {
   const isCamera = channel === 'camera';
   return new PeerLink({
     channel,
@@ -327,11 +353,12 @@ function newLink(channel: Channel): PeerLink {
     // 摄像头是画中画小窗，别让它抢走屏幕共享的码率
     videoBitrate: isCamera ? 1_200_000 : 8_000_000,
     videoFramerate: isCamera ? 24 : 30,
-    send: sendSignal,
+    // 每条连接只对应一个观众，SDP/ICE 必须带 to，绝不能广播
+    send: (msg) => sendTo(viewerId, msg),
     onState: (s) => {
       if (channel === 'media') {
         els.statState.textContent = s;
-        if (s === 'connected') setPill(els.peerPill, '对方已连接', 'ok');
+        if (s === 'connected') setPeerOnline(true);
         else if (s === 'failed') setPill(els.peerPill, '连接失败', 'bad');
         else if (s === 'disconnected') setPill(els.peerPill, '连接不稳定', 'warn');
         return;
@@ -349,8 +376,8 @@ function newLink(channel: Channel): PeerLink {
       if (channel === 'media') renderMediaStats(stats);
     },
     onTrack: (stream) => {
-      if (channel === 'camera') attachRemoteCamera(stream);
-      else if (channel === 'voice') attachRemoteVoice(stream);
+      if (channel === 'camera') attachRemoteCamera(stream, viewerId);
+      else if (channel === 'voice') attachRemoteVoice(stream, viewerId);
     },
   });
 }
@@ -366,7 +393,8 @@ function applyVolume(value: number): void {
   localStorage.setItem(VOLUME_KEY, String(hostVolume));
 }
 
-function attachRemoteVoice(stream: MediaStream): void {
+function attachRemoteVoice(stream: MediaStream, viewerId: string): void {
+  remoteVoiceViewerId = viewerId;
   els.remoteVoice.srcObject = stream;
   els.remoteVoice.volume = hostVolume;
   void els.remoteVoice.play().catch(() => {
@@ -376,64 +404,110 @@ function attachRemoteVoice(stream: MediaStream): void {
   state.remoteVoiceLevel = new AudioLevel(stream);
 }
 
-/**
- * 把本地已经打开的麦克风/摄像头同步到对端。
- *
- * 必须在 peerOnline 之后才能建链路 —— 早于对方上线就发起 offer，
- * 消息会被服务端直接丢掉（对端 socket 还不存在），之后不会自动补发。
- */
-function resyncOutbound(): void {
-  if (!state.peerOnline) return;
-
-  const micTrack = state.mic.audioTrack;
-  if (micTrack) ensureLink('voice').sendTrack(micTrack, new MediaStream([micTrack]));
-
-  const cameraTrack = state.camera.videoTrack;
-  if (cameraTrack) ensureLink('camera').sendTrack(cameraTrack, new MediaStream([cameraTrack]));
+function ensureViewer(viewerId: string): ViewerLinks {
+  let links = state.viewerLinks.get(viewerId);
+  if (!links) {
+    links = { media: null, voice: null, camera: null };
+    state.viewerLinks.set(viewerId, links);
+  }
+  return links;
 }
 
-function openMediaLink(): void {
-  if (!state.stream || !state.peerOnline) return;
-  closeLink('media');
+/**
+ * 把本地已经打开的麦克风/摄像头同步到一个（或所有）观众。
+ *
+ * 必须在观众上线之后才能建链路 —— 早于对方上线就发起 offer，
+ * 消息会被服务端直接丢掉（对端 socket 还不存在），之后不会自动补发。
+ */
+function resyncOutbound(viewerId?: string): void {
+  const ids = viewerId ? [viewerId] : [...state.viewerLinks.keys()];
+  if (ids.length === 0) return;
 
-  const link = newLink('media');
-  state.mediaLink = link;
+  const micTrack = state.mic.audioTrack;
+  const cameraTrack = state.camera.videoTrack;
 
-  for (const track of state.stream.getTracks()) {
-    link.addTrack(track, state.stream);
+  for (const id of ids) {
+    if (micTrack) ensureLink('voice', id).sendTrack(micTrack, new MediaStream([micTrack]));
+    if (cameraTrack) ensureLink('camera', id).sendTrack(cameraTrack, new MediaStream([cameraTrack]));
+  }
+}
+
+/** 给一个观众开（或重开）画面连接。多个观众各自一条，互不影响 */
+function openMediaLink(viewerId: string): void {
+  const stream = state.stream;
+  if (!stream) return;
+
+  const links = ensureViewer(viewerId);
+  links.media?.close();
+
+  const link = newLink('media', viewerId);
+  links.media = link;
+
+  for (const track of stream.getTracks()) {
+    link.addTrack(track, stream);
   }
   link.startStats();
-  // addTrack 会触发 onnegotiationneeded，offer 自动发出去
+  // addTrack 会触发 onnegotiationneeded，带 to 的 offer 自动发出去
 }
 
 /** 对端先发起的通道（比如对方先开麦/先开摄像头），按需建链路再应答 */
-function ensureLink(channel: Channel): PeerLink {
+function ensureLink(channel: Channel, viewerId: string): PeerLink {
+  const links = ensureViewer(viewerId);
   if (channel === 'voice') {
-    if (!state.voiceLink) state.voiceLink = newLink('voice');
-    return state.voiceLink;
+    if (!links.voice) links.voice = newLink('voice', viewerId);
+    return links.voice;
   }
   if (channel === 'camera') {
-    if (!state.cameraLink) state.cameraLink = newLink('camera');
-    return state.cameraLink;
+    if (!links.camera) links.camera = newLink('camera', viewerId);
+    return links.camera;
   }
-  if (!state.mediaLink) state.mediaLink = newLink('media');
-  return state.mediaLink;
+  if (!links.media) links.media = newLink('media', viewerId);
+  return links.media;
 }
 
-function closeLink(channel: Channel): void {
+function closeLink(channel: Channel, viewerId: string): void {
+  const links = state.viewerLinks.get(viewerId);
+  if (!links) return;
+
   if (channel === 'media') {
-    state.mediaLink?.close();
-    state.mediaLink = null;
+    links.media?.close();
+    links.media = null;
   } else if (channel === 'voice') {
-    state.voiceLink?.close();
-    state.voiceLink = null;
+    links.voice?.close();
+    links.voice = null;
   } else {
-    state.cameraLink?.close();
-    state.cameraLink = null;
-    els.pipRemote.srcObject = null;
-    slotOf(els.pipRemote)?.classList.add('hidden');
-    syncPipLayer();
+    links.camera?.close();
+    links.camera = null;
+    if (remoteCameraViewerId === viewerId) clearRemoteCamera();
   }
+}
+
+/** 关掉某个通道的全部观众连接（房主停播 / 断线清理用） */
+function closeAllLinks(channel: Channel): void {
+  for (const viewerId of state.viewerLinks.keys()) closeLink(channel, viewerId);
+}
+
+/** 观众离开：他的三条连接一起收掉，并清掉只在显示他的语音/摄像头 */
+function closeViewer(viewerId: string): void {
+  closeLink('media', viewerId);
+  closeLink('voice', viewerId);
+  closeLink('camera', viewerId);
+  state.viewerLinks.delete(viewerId);
+  if (remoteVoiceViewerId === viewerId) clearRemoteVoice();
+}
+
+function clearRemoteVoice(): void {
+  remoteVoiceViewerId = null;
+  els.remoteVoice.srcObject = null;
+  state.remoteVoiceLevel?.dispose();
+  state.remoteVoiceLevel = null;
+}
+
+function clearRemoteCamera(): void {
+  remoteCameraViewerId = null;
+  els.pipRemote.srcObject = null;
+  slotOf(els.pipRemote)?.classList.add('hidden');
+  syncPipLayer();
 }
 
 const slotOf = (el: Element): HTMLElement | null => el.closest('.pip-slot');
@@ -546,7 +620,8 @@ function renderCameraButton(): void {
   }
 }
 
-function attachRemoteCamera(stream: MediaStream): void {
+function attachRemoteCamera(stream: MediaStream, viewerId: string): void {
+  remoteCameraViewerId = viewerId;
   els.pipRemote.srcObject = stream;
   slotOf(els.pipRemote)?.classList.remove('hidden');
   els.pipToggle.classList.add('hidden');
@@ -688,16 +763,118 @@ function renderMediaStats(stats: PeerStats): void {
   if (stats.lossPct !== undefined) els.statLoss.textContent = `${stats.lossPct.toFixed(1)}%`;
 }
 
+// ---------------------------------------------------------------- 观众名单
+
+function formatJoinedAt(ts: number): string {
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function renderViewers(): void {
+  els.viewerCount.textContent = `${state.viewers.length} / ${state.maxViewers}`;
+  els.viewerList.textContent = '';
+  els.viewerEmpty.classList.toggle('hidden', state.viewers.length > 0);
+
+  for (const viewer of state.viewers) {
+    const item = document.createElement('li');
+    item.className = 'viewer-item';
+
+    const id = document.createElement('span');
+    id.className = 'viewer-id mono';
+    id.textContent = viewer.viewerId;
+    id.title = viewer.viewerId;
+
+    const meta = document.createElement('span');
+    meta.className = 'viewer-meta';
+    meta.textContent = viewer.joinedAt ? `进入于 ${formatJoinedAt(viewer.joinedAt)}` : '';
+
+    const kick = document.createElement('button');
+    kick.type = 'button';
+    kick.className = 'btn ghost small danger';
+    kick.textContent = '移出';
+    kick.title = '把这位观众移出房间';
+    kick.dataset.viewerId = viewer.viewerId;
+
+    item.append(id, meta, kick);
+    els.viewerList.appendChild(item);
+  }
+}
+
+/** 服务端 authoritative 的完整名单：只保留名单里的观众，缺的补上 */
+function applyViewerList(viewers: ViewerInfo[]): void {
+  const seen = new Set<string>();
+  const next: ViewerInfo[] = [];
+  for (const viewer of viewers) {
+    if (!viewer || typeof viewer.viewerId !== 'string' || seen.has(viewer.viewerId)) continue;
+    seen.add(viewer.viewerId);
+    next.push({
+      viewerId: viewer.viewerId,
+      joinedAt: Number.isFinite(viewer.joinedAt) ? viewer.joinedAt : Date.now(),
+    });
+  }
+  next.sort((a, b) => a.joinedAt - b.joinedAt);
+  state.viewers = next;
+  renderViewers();
+  syncViewerLinks();
+}
+
+function upsertViewer(viewerId: string, joinedAt?: number): void {
+  const existing = state.viewers.find((viewer) => viewer.viewerId === viewerId);
+  if (existing) {
+    if (Number.isFinite(joinedAt)) existing.joinedAt = joinedAt as number;
+  } else {
+    state.viewers.push({ viewerId, joinedAt: Number.isFinite(joinedAt) ? (joinedAt as number) : Date.now() });
+  }
+  state.viewers.sort((a, b) => a.joinedAt - b.joinedAt);
+  renderViewers();
+  syncViewerLinks();
+}
+
+function removeViewer(viewerId: string): void {
+  state.viewers = state.viewers.filter((viewer) => viewer.viewerId !== viewerId);
+  renderViewers();
+  syncViewerLinks();
+}
+
+/**
+ * 让「连接表」和「观众名单」保持一致。
+ *
+ * 新观众：如果房主已经在共享，立刻给他开一条 media 连接；
+ * 离开的观众：三条连接一起关掉，避免泄漏 PeerConnection；
+ * 名单没变但连接已经 failed/closed（观众刷新页面重连）时补一条新的。
+ */
+function syncViewerLinks(): void {
+  const ids = new Set(state.viewers.map((viewer) => viewer.viewerId));
+
+  for (const viewerId of [...state.viewerLinks.keys()]) {
+    if (!ids.has(viewerId)) closeViewer(viewerId);
+  }
+
+  for (const viewerId of ids) {
+    ensureViewer(viewerId);
+    const links = state.viewerLinks.get(viewerId);
+    if (!state.stream || !links) continue;
+
+    const mediaState = links.media?.pc.connectionState;
+    if (!links.media || mediaState === 'failed' || mediaState === 'closed') {
+      openMediaLink(viewerId);
+    }
+  }
+
+  setPeerOnline(state.viewers.length > 0);
+}
+
 // ---------------------------------------------------------------- 信令
 
 function connectSignaling(): void {
   if (!state.roomId || !state.hostKey) return;
 
-  // 重新建房/换房间时必须先断旧连接，否则旧 socket 会一直挂着
+  // 重新建房/换房间时必须先断旧连接，否则旧 socket 和 PeerConnection 会一直挂着
   state.signaling?.close();
-  closeLink('media');
-  closeLink('voice');
-  closeLink('camera');
+  for (const viewerId of [...state.viewerLinks.keys()]) closeViewer(viewerId);
+  state.viewers = [];
+  renderViewers();
 
   state.signaling = new Signaling({
     roomId: state.roomId,
@@ -721,39 +898,54 @@ function connectSignaling(): void {
 function handleMessage(msg: AnyMessage): void {
   switch (msg.type) {
     case 'hello':
-      setPeerOnline(msg.peerOnline);
-      break;
-
-    case 'viewer-online':
-      setPeerOnline(true);
-      if (state.stream) openMediaLink();
-      else toast('对方已进入房间，点「选择标签页并开始」');
+      // 房主重连时拿到的是一份完整名单，按它重建每条观众连接
+      if (msg.role !== 'host') break;
+      state.maxViewers = msg.maxViewers;
+      applyViewerList(msg.viewers);
       resyncOutbound();
       break;
 
+    case 'viewer-list':
+      state.maxViewers = msg.maxViewers;
+      applyViewerList(msg.viewers);
+      break;
+
+    case 'viewer-online':
+      state.maxViewers = msg.maxViewers;
+      upsertViewer(msg.viewerId, msg.joinedAt);
+      // 已经在共享就立刻给新观众开画面；麦克风/摄像头也补一份
+      resyncOutbound(msg.viewerId);
+      // 新观众不知道房主当前的麦克风/摄像头开关状态，补一条广播
+      if (state.mic.isOpen) sendSignal({ type: 'voice-state', on: !state.mic.muted });
+      if (state.camera.isOpen) sendSignal({ type: 'camera-state', on: state.camera.enabled });
+      if (!state.stream) toast('有观众进入房间，点「选择标签页并开始」');
+      break;
+
     case 'viewer-offline':
-      setPeerOnline(false);
-      closeLink('media');
-      closeLink('voice');
-      closeLink('camera');
-      resetMediaStats();
+      removeViewer(msg.viewerId);
+      if (state.viewers.length === 0) resetMediaStats();
+      if (msg.reason === 'kicked') toast('已把一位观众移出房间');
       break;
 
     case 'offer': {
-      // 对端先发起的通道（比如对方先开麦/先开摄像头），我们按需建链路再应答
-      const link = msg.channel === 'media' ? state.mediaLink : ensureLink(msg.channel);
-      void link?.handleMessage(msg);
+      // 观众先发起的通道（比如对方先开麦/先开摄像头），按 from 找到是谁再应答
+      if (!msg.from) break;
+      const link = ensureLink(msg.channel, msg.from);
+      void link.handleMessage(msg);
       break;
     }
 
     case 'answer':
     case 'ice':
     case 'renegotiate': {
+      if (!msg.from) break;
+      const links = state.viewerLinks.get(msg.from);
+      if (!links) break;
       const link = msg.channel === 'voice'
-        ? state.voiceLink
+        ? links.voice
         : msg.channel === 'camera'
-          ? state.cameraLink
-          : state.mediaLink;
+          ? links.camera
+          : links.media;
       void link?.handleMessage(msg);
       break;
     }
@@ -763,7 +955,10 @@ function handleMessage(msg: AnyMessage): void {
       break;
 
     case 'camera-state':
-      slotOf(els.pipRemote)?.classList.toggle('is-off', !msg.on);
+      // 房主界面只能显示一路摄像头；只接受当前正在显示的那位观众的状态
+      if (!msg.from || remoteCameraViewerId === null || remoteCameraViewerId === msg.from) {
+        slotOf(els.pipRemote)?.classList.toggle('is-off', !msg.on);
+      }
       break;
 
     case 'chat':
@@ -772,10 +967,13 @@ function handleMessage(msg: AnyMessage): void {
       break;
 
     case 'bye':
+      if (!msg.from) break;
       if (!msg.channel || msg.channel === 'media') {
-        closeLink('media');
-        resetMediaStats();
+        closeLink('media', msg.from);
+        if (state.viewers.length === 0) resetMediaStats();
         setPill(els.peerPill, '对方已停止观看', '');
+      } else {
+        closeLink(msg.channel, msg.from);
       }
       break;
 
@@ -786,9 +984,22 @@ function handleMessage(msg: AnyMessage): void {
 
 function setPeerOnline(online: boolean): void {
   state.peerOnline = online;
-  if (!online) setPill(els.peerPill, '对方离线', '');
-  else if (state.mediaLink?.pc.connectionState === 'connected') setPill(els.peerPill, '对方已连接', 'ok');
-  else setPill(els.peerPill, '对方在房间中', 'warn');
+  const count = state.viewers.length;
+  if (!online || count === 0) {
+    setPill(els.peerPill, '对方离线', '');
+    return;
+  }
+
+  let connected = 0;
+  for (const links of state.viewerLinks.values()) {
+    if (links.media?.pc.connectionState === 'connected') connected += 1;
+  }
+
+  if (connected > 0) {
+    setPill(els.peerPill, count === 1 ? '对方已连接' : `${connected} 位观众已连接`, 'ok');
+  } else {
+    setPill(els.peerPill, count === 1 ? '对方在房间中' : `${count} 位观众在房间中`, 'warn');
+  }
 }
 
 // ---------------------------------------------------------------- 启动
@@ -825,6 +1036,20 @@ async function init(): Promise<void> {
   els.volumeSlider.addEventListener('input', () => applyVolume(Number(els.volumeSlider.value)));
   applyVolume(hostVolume);
   els.prCreate.addEventListener('click', () => void createPersistentRoom());
+  renderViewers();
+
+  // 名单每次变化都会重建 DOM，踢人按钮用事件委托，避免反复绑监听
+  els.viewerList.addEventListener('click', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest<HTMLButtonElement>('button[data-viewer-id]');
+    const viewerId = button?.dataset.viewerId;
+    if (!button || !viewerId) return;
+
+    state.signaling?.send({ type: 'kick-viewer', viewerId });
+    button.disabled = true;
+    button.textContent = '已移出';
+  });
 
   const remoteSlot = slotOf(els.pipRemote);
   if (remoteSlot) {
@@ -867,35 +1092,49 @@ async function init(): Promise<void> {
   });
 
   // 排查用的只读快照，刻意不暴露 hostKey
-  window.looklookDebug = () => ({
-    roomId: state.roomId,
-    peerOnline: state.peerOnline,
-    browser: state.capability.browser,
-    canTabAudio: state.capability.canTabAudio,
-    captureBlocked: state.captureBlocked,
-    surface: state.stream?.getVideoTracks()[0]?.getSettings().displaySurface ?? null,
-    audioTracks: state.stream?.getAudioTracks().length ?? 0,
-    sharedLevel: state.sharedAudio?.sample() ?? 0,
-    warning: state.warning,
-    media: state.mediaLink?.pc.connectionState ?? null,
-    voice: state.voiceLink?.pc.connectionState ?? null,
-    voiceRecvAudio:
-      state.voiceLink?.pc.getReceivers().filter((r) => r.track?.kind === 'audio' && r.track.readyState === 'live')
-        .length ?? 0,
-    micOpen: state.mic.isOpen,
-    micMuted: state.mic.muted,
-    micTrackEnabled: state.mic.audioTrack?.enabled ?? null,
-    remoteVoicePaused: els.remoteVoice.paused,
-    remoteVoiceLevel: state.remoteVoiceLevel?.sample() ?? 0,
-    camera: state.cameraLink?.pc.connectionState ?? null,
-    cameraOpen: state.camera.isOpen,
-    cameraEnabled: state.camera.enabled,
-    cameraLocalVideo: els.pipLocal.videoWidth,
-    cameraRemoteVideo: els.pipRemote.videoWidth,
-    cameraRecvVideo:
-      state.cameraLink?.pc.getReceivers().filter((r) => r.track?.kind === 'video' && r.track.readyState === 'live')
-        .length ?? 0,
-  });
+  window.looklookDebug = () => {
+    const links = [...state.viewerLinks.values()];
+    const primary = links[0] ?? null;
+    return {
+      roomId: state.roomId,
+      peerOnline: state.peerOnline,
+      viewerCount: state.viewers.length,
+      viewers: state.viewers.map((viewer) => {
+        const viewerLinks = state.viewerLinks.get(viewer.viewerId);
+        return {
+          viewerId: viewer.viewerId,
+          media: viewerLinks?.media?.pc.connectionState ?? null,
+          voice: viewerLinks?.voice?.pc.connectionState ?? null,
+          camera: viewerLinks?.camera?.pc.connectionState ?? null,
+        };
+      }),
+      browser: state.capability.browser,
+      canTabAudio: state.capability.canTabAudio,
+      captureBlocked: state.captureBlocked,
+      surface: state.stream?.getVideoTracks()[0]?.getSettings().displaySurface ?? null,
+      audioTracks: state.stream?.getAudioTracks().length ?? 0,
+      sharedLevel: state.sharedAudio?.sample() ?? 0,
+      warning: state.warning,
+      media: primary?.media?.pc.connectionState ?? null,
+      voice: primary?.voice?.pc.connectionState ?? null,
+      voiceRecvAudio:
+        primary?.voice?.pc.getReceivers().filter((r) => r.track?.kind === 'audio' && r.track.readyState === 'live')
+          .length ?? 0,
+      micOpen: state.mic.isOpen,
+      micMuted: state.mic.muted,
+      micTrackEnabled: state.mic.audioTrack?.enabled ?? null,
+      remoteVoicePaused: els.remoteVoice.paused,
+      remoteVoiceLevel: state.remoteVoiceLevel?.sample() ?? 0,
+      camera: primary?.camera?.pc.connectionState ?? null,
+      cameraOpen: state.camera.isOpen,
+      cameraEnabled: state.camera.enabled,
+      cameraLocalVideo: els.pipLocal.videoWidth,
+      cameraRemoteVideo: els.pipRemote.videoWidth,
+      cameraRecvVideo:
+        primary?.camera?.pc.getReceivers().filter((r) => r.track?.kind === 'video' && r.track.readyState === 'live')
+          .length ?? 0,
+    };
+  };
 }
 
 void init();
