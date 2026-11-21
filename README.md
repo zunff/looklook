@@ -48,17 +48,27 @@
 
 ## 技术栈
 
-**TypeScript + 原生 DOM + Node**，没有框架，没有 bundler。
+**React 19 + Vite + TypeScript + Tailwind CSS v4**，组件层是 shadcn 的做法
+（Radix 原语 + 本地组件文件），服务端是纯 Node，没有 Next.js。
 
 不引 Next.js 是刻意的：这个应用的服务端逻辑是「一条 WebSocket 长连接 + 进程内房间 Map +
 静态文件」，Next 的 App Router / RSC / Route Handler 全是围绕无状态请求-响应设计的，
 Route Handler 在 serverless 下不支持 WebSocket upgrade；要支持就得挂 custom server，
 等于放弃 Next 的构建管线。而且线上那台机器只有 1.6G 内存，Next 构建期峰值很容易 OOM。
+Vite 只负责前端，产物还是普通静态文件，部署方式没有变化。
 
 TypeScript 的价值集中在这里：**信令协议**横跨服务端和两个前端，字段对不齐就是静默故障。
 协议定义在 `src/shared/protocol.ts`，三端共用，改一处编译器会告诉你另外两处哪里崩了。
 
----
+分层约定：
+
+- `src/session/` —— **跟 React 无关**的会话控制器。WebRTC、信令、采集、播放状态都在这里，
+  对外只暴露 `subscribe()` / `getSnapshot()`，页面用 `useSyncExternalStore` 订阅。
+- `src/pages/` —— 四个页面各自的组件，只做渲染，不碰 `RTCPeerConnection`。
+- `src/ui/` —— 通用组件（Button / Dialog / Switch / Slider / Toast），shadcn 风格。
+- `src/client/` —— 纯逻辑与浏览器 API 封装（PeerLink、信令、麦克风、采集诊断、缓冲）。
+
+这样拆的好处：改样式不会碰到 WebRTC 生命周期，调 RTC 也不用读 JSX。
 
 ## 快速开始
 
@@ -79,7 +89,9 @@ pnpm start
 
 > 选中的标签页可以切到后台，`getDisplayMedia` 不会因此中断。但别关掉那个标签页。
 
-开发时 `pnpm dev` 会先构建再用 `node --watch` 跑；改完前端要重新 `pnpm build`（没有热更新）。
+开发时先 `pnpm build` 跑一次（生成 `dist/server`），之后 `pnpm dev` 会同时起
+Vite 开发服务器（`:5173`，带 HMR）和 `node --watch dist/server/index.js`（`:8080`），
+Vite 把 `/api` 和 `/signal` 代理到后端。只改前端时不需要重新构建。
 
 ---
 
@@ -454,21 +466,31 @@ ICE_SERVERS=[{"urls":["stun:stun.l.google.com:19302"]},{"urls":["turn:1.2.3.4:34
 ## 结构
 
 ```
-src/shared/protocol.ts   信令协议（纯类型，编译后擦除，三端共用）
-src/server/index.ts      HTTP 静态服务 + WebSocket 信令 + 房间管理（唯一依赖 ws）
-src/client/ui.ts         共用 UI 工具
-src/client/signaling.ts  带重连的 WebSocket 客户端
-src/client/rtc.ts        PeerLink：一条 PC = 一个通道，完美协商 + 统计
-src/client/mic.ts        麦克风采集
-src/client/camera.ts     摄像头采集（画中画，低码率）
-src/client/audio-level.ts 实时音量分析（电平条 + 静音检测共用）
-src/client/capture-audio.ts 采集音频诊断：区分「没轨道」/「选错共享对象」/「静音」
-src/client/host.ts       房主端
-src/client/watch.ts      观众端
+src/shared/protocol.ts       信令协议（浏览器端和服务端共用）
+src/server/index.ts          HTTP 静态服务 + WebSocket 信令 + 房间管理（唯一依赖 ws）
+src/server/accounts.ts       账号 / 会话 / 房间归属（MySQL）
+
+src/app/                     Vite 多页入口：index / host / watch / account 的 html + tsx
+src/pages/                   React 页面：home / host / watch / account
+src/components/              业务组件：顶栏账号、聊天面板、弹幕层、电平表、状态胶囊
+src/ui/                     shadcn 风格通用组件（Radix 原语 + cva + cn）
+src/styles/globals.css      设计令牌（@theme）+ Tailwind 入口 + 弹幕动画
+
+src/session/host-session.ts  房主端会话：采集、每个观众三条 PeerConnection、源控制
+src/session/viewer-session.ts 观众端会话：收画面、双向语音/摄像头、密码与重连
+src/session/chat-store.ts    聊天记录 + localStorage 持久化（纯数据）
+src/session/account*.ts      账号状态（一份缓存，顶栏和账号页共用）
+
+src/client/rtc.ts            PeerLink：一条 PC = 一个通道，完美协商 + 统计
+src/client/signaling.ts      带重连的 WebSocket 客户端
+src/client/mic.ts            麦克风采集
+src/client/camera.ts         摄像头采集（画中画，低码率）
+src/client/audio-level.ts    实时音量分析（电平条 + 静音检测共用）
+src/client/capture-audio.ts  采集音频诊断：区分「没轨道」/「选错共享对象」/「静音」
 src/client/source-control.ts 房主页 ↔ 源控制扩展桥接的页面侧客户端
-public/                   HTML + CSS（构建时拷进 dist/public）
-extensions/source-control/  MV3 扩展：弹窗配对 + 后台注入 + /host 桥接（不参与构建）
-deploy/                   systemd unit / nginx 配置 / 部署脚本
+public/                       Vite publicDir（构建时原样拷进 dist/public）
+extensions/source-control/    MV3 扩展：弹窗配对 + 后台注入 + /host 桥接（不参与构建）
+deploy/                       systemd unit / nginx 配置 / 部署脚本
 ```
 
 信令协议极简，服务端不解析 SDP，只按 `channel` 原样转发：
@@ -477,7 +499,7 @@ deploy/                   systemd unit / nginx 配置 / 部署脚本
 host  ──offer/answer/ice(media|voice)──▶ server ──▶ viewer
 ```
 
-房间状态全在内存里，重启服务房间就没了。房间码 12 小时无活动自动回收。
+房间状态全在内存里，重启服务房间就没了；房间凭证和归属写到 MySQL（配了 `DB_HOST` 时）。
 
 ---
 

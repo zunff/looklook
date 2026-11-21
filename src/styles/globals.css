@@ -1,0 +1,213 @@
+/*
+ * 设计令牌 + Tailwind 入口。
+ *
+ * 颜色、圆角、阴影只在这里定义，组件里一律用 utility class，
+ * 不再出现写死的色值 —— 改主题只改这一段。
+ */
+@import "tailwindcss";
+
+/* Vite 的 root 是 src/app，Tailwind 默认只扫那里；这里显式声明整个 src */
+@source "../../src";
+
+@theme {
+  /* 中性炭黑：不偏黄不偏蓝，避免"脏"的观感 */
+  --color-bg: #0a0a0c;
+  --color-bg-soft: #0f0f12;
+  --color-surface: #141417;
+  --color-surface-2: #1b1b1f;
+  --color-surface-3: #232328;
+  --color-surface-4: #2e2e35;
+
+  --color-border: #26262c;
+  --color-border-2: #35353d;
+
+  --color-ink: #eaeaef;
+  --color-ink-strong: #fbfbfd;
+  --color-muted: #9a9aa4;
+  --color-muted-2: #6d6d77;
+
+  /* 主色：暖杏。中性底色上它是唯一的暖色，才显得克制 */
+  --color-accent: #f0a97f;
+  --color-accent-2: #e0956a;
+  --color-accent-ink: #1a1109;
+
+  --color-ok: #6fd39b;
+  --color-warn: #e9c07b;
+  --color-bad: #ef7d77;
+
+  --radius-xs: 9px;
+  --radius-sm: 11px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+  --ease-out-soft: cubic-bezier(0.22, 0.61, 0.36, 1);
+
+  --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.35);
+  --shadow-lift: 0 16px 40px rgb(0 0 0 / 0.5);
+  --shadow-float: 0 24px 70px rgb(0 0 0 / 0.62);
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html {
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    margin: 0;
+    background:
+      radial-gradient(900px 420px at 50% -260px, rgb(240 169 127 / 0.055) 0%, transparent 72%),
+      var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  ::selection {
+    background: rgb(240 168 120 / 0.28);
+  }
+
+  /* 滚动条低调一点，别抢画面 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-surface-4) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--color-surface-4);
+    border-radius: 999px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+}
+
+@layer utilities {
+  /* 播放器里的按钮不显示系统焦点圈，换成柔和的描边 */
+  .player-focus:focus-visible {
+    outline: 2px solid rgb(255 255 255 / 0.75);
+    outline-offset: 2px;
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .safe-px {
+    padding-left: max(40px, var(--safe-left));
+    padding-right: max(40px, var(--safe-right));
+  }
+}
+
+/* ---------------- 动效 ---------------- */
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes pop-in {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes sheet-up {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translate(-50%, 10px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+/* ---------------- 弹幕 ---------------- */
+
+@keyframes danmaku-fly {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(var(--danmaku-distance, calc(-100vw - 100%)));
+  }
+}
+
+.danmaku-item {
+  position: absolute;
+  left: 100%;
+  white-space: nowrap;
+  font-weight: 600;
+  color: #fff;
+  text-shadow:
+    0 1px 3px rgb(0 0 0 / 0.95),
+    0 0 12px rgb(0 0 0 / 0.6);
+  will-change: transform;
+  animation-name: danmaku-fly;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+  pointer-events: none;
+}
+
+/* ---------------- 页面骨架 ---------------- */
+
+html,
+body {
+  overscroll-behavior-y: none;
+}
+
+/* 观众端整页交给播放器铺满，不要页面滚动 */
+body.viewer-page {
+  overflow: hidden;
+  background: #000;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

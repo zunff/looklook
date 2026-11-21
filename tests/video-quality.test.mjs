@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readQuality, resolutionScale, isVideoQuality } from '../dist/public/client/video-quality.js';
+import { readQuality, resolutionScale, isVideoQuality } from '../dist/lib/client/video-quality.js';
 
 test('清晰度只按目标下采样，不放大低清源', () => {
   assert.equal(resolutionScale(1080, '720p'), 1.5);

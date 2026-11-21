@@ -13,7 +13,7 @@ import {
   renameSync,
   unlinkSync,
 } from 'node:fs';
-import { join, extname, normalize } from 'node:path';
+import { join, extname, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -439,9 +439,12 @@ const MIME: Record<string, string> = {
 async function sendFile(res: ServerResponse, filePath: string): Promise<void> {
   try {
     const body = await readFile(filePath);
+    // Vite 的产物文件名里带内容 hash，可以放心长缓存；
+    // 其余文件（HTML 尤其）必须每次校验，否则发版后用户会看到旧页面。
+    const hashed = filePath.startsWith(join(PUBLIC_DIR, 'assets') + sep);
     res.writeHead(200, {
       'content-type': MIME[extname(filePath)] ?? 'application/octet-stream',
-      'cache-control': 'no-cache',
+      'cache-control': hashed ? 'public, max-age=31536000, immutable' : 'no-cache',
       'x-content-type-options': 'nosniff',
     });
     res.end(body);

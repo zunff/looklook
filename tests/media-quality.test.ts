@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PeerLink, mediaBitrateForViewers } from '../dist/public/client/rtc.js';
+import { PeerLink, mediaBitrateForViewers } from '../dist/lib/client/rtc.js';
 
 test('media bitrate caps follow viewer count', () => {
   assert.equal(mediaBitrateForViewers(0), 8_000_000);

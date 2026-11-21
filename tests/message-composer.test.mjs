@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { composerPlacement } from '../dist/public/client/message-composer.js';
+import { composerPlacement } from '../dist/lib/client/message-composer.js';
 
 test('independent input row remains within short keyboard viewports', () => {
   for (const height of [70, 90, 110, 180, 390]) {

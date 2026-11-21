@@ -1,0 +1,841 @@
+import { AudioLevel } from '@/client/audio-level';
+import { Camera } from '@/client/camera';
+import { Mic } from '@/client/mic';
+import { PeerLink } from '@/client/rtc';
+import type { PeerStats } from '@/client/rtc';
+import { setReceiverBuffer } from '@/client/playback-buffer';
+import { Signaling } from '@/client/signaling';
+import { formatBitrate } from '@/client/ui';
+import type { VideoQuality } from '@/client/video-quality';
+import type { AnyMessage, Channel, IceServerConfig, PlaybackStateFields, SignalMessage } from '@/shared/protocol';
+import {
+  MAX_VIEWERS_PER_ROOM,
+  PLAYBACK_UNAVAILABLE_MESSAGE,
+  isPlaybackState,
+  parseRoomId,
+} from '@/shared/protocol';
+import { toast } from '@/ui/toast';
+import { ChatStore } from './chat-store';
+import type { Pill, PillKind } from './host-session';
+
+const VOLUME_KEY = 'looklook.volume';
+const PASS_KEY = 'looklook.pass.';
+const VIEWER_ID_KEY = 'looklook.viewerId.';
+
+export type OverlayKind =
+  | 'password'
+  | 'connecting'
+  | 'waiting-host'
+  | 'host-left'
+  | 'host-stopped'
+  | 'kicked'
+  | 'full'
+  | 'error'
+  | 'tap-to-play'
+  | null;
+
+export interface ViewerOverlay {
+  kind: OverlayKind;
+  title: string;
+  text: string;
+  hint?: string;
+  /** 密码遮罩用 */
+  roomName?: string;
+  canRetry?: boolean;
+  action?: 'enter' | 'play';
+}
+
+export interface ViewerSnapshot {
+  roomId: string | null;
+  hostOnline: boolean;
+  status: Pill;
+  voice: Pill;
+  micOpen: boolean;
+  micMuted: boolean;
+  cameraOpen: boolean;
+  cameraEnabled: boolean;
+  remoteCameraOn: boolean;
+  remoteCameraMuted: boolean;
+  /** 房主的语音流是否已经到达（驱动 <audio> 重新绑定，胶囊变化并不能代表这件事） */
+  remoteVoiceReady: boolean;
+  hasMedia: boolean;
+  overlay: ViewerOverlay | null;
+  playback: PlaybackStateFields & { pending: boolean };
+  qualityInfo: string;
+  sourceStatus: string;
+  statsText: string;
+  stableBuffer: boolean;
+  volume: number;
+  chatUnread: number;
+  voiceBlocked: boolean;
+}
+
+function initial(): ViewerSnapshot {
+  return {
+    roomId: null,
+    hostOnline: false,
+    status: { text: '未连接', kind: '' },
+    voice: { text: '语音未开启', kind: '' },
+    micOpen: false,
+    micMuted: false,
+    cameraOpen: false,
+    cameraEnabled: true,
+    remoteCameraOn: false,
+    remoteCameraMuted: false,
+    remoteVoiceReady: false,
+    hasMedia: false,
+    overlay: {
+      kind: 'connecting',
+      title: '准备进入',
+      text: '浏览器要求先点一下才允许带声音播放',
+      hint: '',
+      action: 'enter',
+    },
+    playback: {
+      available: false,
+      paused: null,
+      reason: 'pending',
+      message: '等待房主的源控制状态',
+      at: Date.now(),
+      pending: false,
+    },
+    qualityInfo: '',
+    sourceStatus: '源控制：等待房主',
+    statsText: '等待连接',
+    stableBuffer: false,
+    volume: 1,
+    chatUnread: 0,
+    voiceBlocked: false,
+  };
+}
+
+/**
+ * 观众端会话：收画面、双向语音、双向摄像头、源视频控制请求。
+ * 和房主端一样，所有 WebRTC 逻辑都在这里，React 只负责画。
+ */
+export class ViewerSession {
+  private snapshot: ViewerSnapshot = initial();
+  private listeners = new Set<() => void>();
+
+  private iceServers: IceServerConfig[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+  private signaling: Signaling | null = null;
+  private mediaLink: PeerLink | null = null;
+  private voiceLink: PeerLink | null = null;
+  private cameraLink: PeerLink | null = null;
+  private mic = new Mic();
+  private camera = new Camera();
+  private token: string | null = null;
+  private started = false;
+  private sourceWidth = 0;
+  private sourceHeight = 0;
+  private sentWidth = 0;
+  private sentHeight = 0;
+  private qualityLimitation = '';
+  private playbackBufferMs = 0;
+  private receiverBufferTouched = false;
+  private playbackPendingTimer = 0;
+  private sourceBadgeTimer = 0;
+
+  chat: ChatStore | null = null;
+  chatOpen = false;
+  /**
+   * 弹幕层是命令式 DOM（一帧一条，不适合进 React 快照），
+   * 收到带 danmaku 标记的消息时通过这个回调交给页面去飘。
+   */
+  onDanmaku: ((text: string) => void) | null = null;
+
+  mediaStream: MediaStream | null = null;
+  remoteVoiceStream: MediaStream | null = null;
+  remoteCameraStream: MediaStream | null = null;
+  localCameraStream: MediaStream | null = null;
+  remoteVoiceLevel: AudioLevel | null = null;
+
+  constructor(readonly roomId: string | null) {
+    this.patch({ roomId });
+    if (roomId) this.chat = new ChatStore(roomId);
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  getSnapshot = (): ViewerSnapshot => this.snapshot;
+
+  private patch(next: Partial<ViewerSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...next };
+    for (const listener of this.listeners) listener();
+  }
+
+  // ---------------------------------------------------------------- 启动
+
+  async init(): Promise<void> {
+    await this.loadIceServers();
+    const volume = Number(localStorage.getItem(VOLUME_KEY) ?? '1');
+    this.patch({ volume: Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1 });
+
+    if (!this.roomId) {
+      this.showOverlay({
+        kind: 'error',
+        title: '房间码无效',
+        text: '链接看起来不完整，请向房主要完整链接',
+      });
+      return;
+    }
+
+    let token: string | null = null;
+    try {
+      token = sessionStorage.getItem(`looklook.token.${this.roomId}`);
+    } catch {
+      token = null;
+    }
+    if (token) {
+      this.token = token;
+      this.start();
+      return;
+    }
+    await this.checkPassword();
+  }
+
+  dispose(): void {
+    this.send({ type: 'bye', channel: 'media' });
+    this.mic.close();
+    this.signaling?.close();
+  }
+
+  private async loadIceServers(): Promise<void> {
+    try {
+      const res = await fetch('/api/ice');
+      const data = (await res.json()) as { iceServers?: IceServerConfig[] };
+      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) this.iceServers = data.iceServers;
+    } catch {
+      /* 默认 STUN */
+    }
+  }
+
+  private start(): void {
+    this.started = true;
+    this.showOverlay({ kind: 'connecting', title: '正在连接', text: '等待房主的画面' });
+    this.connect();
+  }
+
+  async enter(): Promise<void> {
+    if (this.started) return;
+    this.start();
+  }
+
+  private showOverlay(overlay: Omit<ViewerOverlay, 'kind'> & { kind: OverlayKind }): void {
+    this.patch({ overlay: { ...overlay, hint: overlay.hint ?? '' } });
+  }
+
+  hideOverlay(): void {
+    if (this.snapshot.overlay) this.patch({ overlay: null });
+  }
+
+  /**
+   * 浏览器拦下自动播放时用：给用户一个真正的手势入口。
+   * 移动端 Safari 不认「几秒前点过进入观看」这次手势，必须再点一下。
+   */
+  markTapToPlay(): void {
+    // 密码/断线这类遮罩优先级更高，不要被播放提示顶掉
+    const kind = this.snapshot.overlay?.kind;
+    if (kind && kind !== 'connecting' && kind !== 'tap-to-play') return;
+    this.showOverlay({
+      kind: 'tap-to-play',
+      title: '点一下开始播放',
+      text: '浏览器拦住了自动播放，点下面这个按钮继续',
+      action: 'play',
+    });
+  }
+
+  // ---------------------------------------------------------------- 密码
+
+  private async checkPassword(): Promise<void> {
+    if (!this.roomId) return;
+    let info: { needsPassword?: boolean; name?: string } | null = null;
+    try {
+      const res = await fetch(`/api/room/${this.roomId}`);
+      if (res.status === 404) {
+        this.showOverlay({
+          kind: 'error',
+          title: '房间不存在或已过期',
+          text: '请向房主要一个新链接',
+        });
+        return;
+      }
+      info = (await res.json()) as { needsPassword?: boolean; name?: string };
+    } catch {
+      return; // 网络抖动就按无密码走
+    }
+
+    if (!info?.needsPassword) {
+      this.showOverlay({
+        kind: 'connecting',
+        title: '准备进入',
+        text: '房间码',
+        action: 'enter',
+        hint: '浏览器要求先有一次点击才允许带声音播放。',
+      });
+      return;
+    }
+
+    // 记住过密码就直接进
+    const saved = localStorage.getItem(PASS_KEY + this.roomId);
+    if (saved) {
+      const token = await this.unlockWith(saved);
+      if (token) {
+        this.token = token;
+        this.start();
+        return;
+      }
+      localStorage.removeItem(PASS_KEY + this.roomId);
+    }
+
+    this.showOverlay({
+      kind: 'password',
+      title: info?.name ? `进入「${info.name}」` : '这是一个加密房间',
+      text: '输入密码才能进入',
+      roomName: info?.name,
+    });
+  }
+
+  private async unlockWith(password: string): Promise<string | null> {
+    try {
+      const res = await fetch(`/api/room/${this.roomId}/unlock`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { token?: string };
+      return data.token ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** @returns 是否成功 */
+  async submitPassword(password: string, remember: boolean): Promise<boolean> {
+    const token = await this.unlockWith(password);
+    if (!token) return false;
+    if (remember) localStorage.setItem(PASS_KEY + this.roomId, password);
+    this.token = token;
+    this.start();
+    return true;
+  }
+
+  // ---------------------------------------------------------------- 信令
+
+  private send(msg: SignalMessage): void {
+    this.signaling?.send(msg);
+  }
+
+  private connect(): void {
+    if (!this.roomId) return;
+    this.signaling = new Signaling({
+      roomId: this.roomId,
+      role: 'viewer',
+      token: this.token ?? undefined,
+      viewerId: sessionStorage.getItem(VIEWER_ID_KEY + this.roomId) ?? undefined,
+      onStatus: (text, kind) => this.patch({ status: { text, kind }, statsText: text }),
+      onMessage: (msg) => this.handleMessage(msg),
+      onClose: (code) => {
+        if (code === 4004) {
+          this.showOverlay({ kind: 'error', title: '房间不存在或已过期', text: '请向房主要一个新链接' });
+        } else if (code === 4002) {
+          this.showOverlay({
+            kind: 'error',
+            title: '这个观众位已在另一个页面打开',
+            text: '你在另一个标签页里打开了同一个房间，这里已断开。',
+            hint: '关掉那个页面后刷新本页即可重新接上。',
+          });
+        } else if (code === 4006) {
+          this.teardownLinks();
+          this.showOverlay({
+            kind: 'kicked',
+            title: '你已被移出房间',
+            text: '房主把你移出了这个房间，页面不会自动重连。',
+            hint: '如果需要继续观看，请让房主重新邀请你。',
+          });
+        } else if (code === 4005) {
+          // 进入凭证过期（服务器重启过就会这样）：清掉旧 token，重新走一次密码流程
+          try {
+            sessionStorage.removeItem(`looklook.token.${this.roomId}`);
+          } catch {
+            /* 隐私模式忽略 */
+          }
+          this.token = null;
+          this.started = false;
+          void this.checkPassword();
+        } else if (code === 4007) {
+          this.teardownLinks();
+          this.showOverlay({
+            kind: 'full',
+            title: '房间人数已满',
+            text: `这个房间最多同时有 ${MAX_VIEWERS_PER_ROOM} 位观众。`,
+            hint: '等有人离开后刷新页面再试。',
+          });
+        } else if (code >= 4000 && code < 4100) {
+          // 其余致命断开不能把页面晾在「正在连接」上
+          this.showOverlay({
+            kind: 'error',
+            title: '连接被服务端断开',
+            text: `原因代码 ${code}，刷新页面或向房主要一个新的链接。`,
+          });
+        }
+      },
+    });
+    this.signaling.connect();
+  }
+
+  private newLink(channel: Channel): PeerLink {
+    const isCamera = channel === 'camera';
+    return new PeerLink({
+      channel,
+      iceServers: this.iceServers,
+      polite: true,
+      videoBitrate: isCamera ? 1_200_000 : 8_000_000,
+      videoFramerate: isCamera ? 24 : 30,
+      send: (msg) => this.send(msg),
+      onTrack: (stream) => {
+        if (channel === 'media') {
+          this.mediaStream = stream;
+          this.applyBuffer();
+          this.patch({ hasMedia: true });
+          this.hideOverlay();
+        } else if (channel === 'camera') {
+          this.remoteCameraStream = stream;
+          this.patch({ remoteCameraOn: true, remoteCameraMuted: false });
+        } else {
+          this.remoteVoiceStream = stream;
+          this.remoteVoiceLevel?.dispose();
+          this.remoteVoiceLevel = new AudioLevel(stream);
+          this.patch({ remoteVoiceReady: true, voiceBlocked: false });
+        }
+      },
+      onState: (state) => {
+        if (channel === 'media') {
+          if (state === 'connecting') this.setStatus('连接中', 'warn');
+          else if (state === 'connected') this.setStatus('已连接', 'ok');
+          else if (state === 'disconnected') this.setStatus('连接不稳定', 'warn');
+          else if (state === 'failed') {
+            this.setStatus('连接失败', 'bad');
+            this.send({ type: 'renegotiate', channel: 'media' });
+          }
+        } else if (channel === 'voice') {
+          if (state === 'connected') this.patch({ voice: { text: '语音已连接', kind: 'ok' } });
+          else if (state === 'failed') this.patch({ voice: { text: '语音连接失败', kind: 'bad' } });
+        }
+      },
+      onStats: (stats) => {
+        if (channel === 'media') this.renderStats(stats);
+      },
+    });
+  }
+
+  private setStatus(text: string, kind: PillKind): void {
+    this.patch({ status: { text, kind }, statsText: text });
+  }
+
+  private ensureLink(channel: Channel): PeerLink {
+    if (channel === 'voice') {
+      if (!this.voiceLink) this.voiceLink = this.newLink('voice');
+      return this.voiceLink;
+    }
+    if (channel === 'camera') {
+      if (!this.cameraLink) this.cameraLink = this.newLink('camera');
+      return this.cameraLink;
+    }
+    if (!this.mediaLink) {
+      this.mediaLink = this.newLink('media');
+      this.mediaLink.startStats();
+    }
+    return this.mediaLink;
+  }
+
+  private resyncOutbound(): void {
+    if (!this.snapshot.hostOnline) return;
+    const micTrack = this.mic.audioTrack;
+    if (micTrack) this.ensureLink('voice').sendTrack(micTrack, new MediaStream([micTrack]));
+    const cameraTrack = this.camera.videoTrack;
+    if (cameraTrack) this.ensureLink('camera').sendTrack(cameraTrack, new MediaStream([cameraTrack]));
+  }
+
+  private closeLink(channel: Channel): void {
+    if (channel === 'voice') {
+      this.voiceLink?.close();
+      this.voiceLink = null;
+      this.remoteVoiceStream = null;
+      this.patch({ remoteVoiceReady: false });
+    } else if (channel === 'camera') {
+      this.cameraLink?.close();
+      this.cameraLink = null;
+      this.remoteCameraStream = null;
+      this.patch({ remoteCameraOn: false });
+    } else {
+      this.mediaLink?.close();
+      this.mediaLink = null;
+      this.mediaStream = null;
+      this.patch({ hasMedia: false });
+    }
+  }
+
+  private teardownLinks(): void {
+    this.closeLink('media');
+    this.closeLink('voice');
+    this.closeLink('camera');
+  }
+
+  // ---------------------------------------------------------------- 播放缓冲
+
+  private applyBuffer(): void {
+    const receivers =
+      this.mediaLink?.pc.getReceivers().filter((receiver) => receiver.track.readyState === 'live') ?? [];
+    if (!this.playbackBufferMs && !this.receiverBufferTouched) {
+      this.patch({ stableBuffer: false });
+      return;
+    }
+    const supported = receivers.map((receiver) => setReceiverBuffer(receiver, this.playbackBufferMs));
+    if (supported.some(Boolean)) this.receiverBufferTouched = true;
+    const allSupported = supported.length > 0 && supported.every(Boolean);
+    if (!allSupported && this.playbackBufferMs) {
+      for (const receiver of receivers) setReceiverBuffer(receiver, 0);
+      this.playbackBufferMs = 0;
+    }
+    this.patch({ stableBuffer: allSupported && this.playbackBufferMs > 0 });
+    if (!allSupported) toast('当前浏览器不支持缓冲目标设置，使用自动缓冲');
+  }
+
+  toggleBuffer(): void {
+    this.playbackBufferMs = this.playbackBufferMs > 0 ? 0 : 1000;
+    const supported = (() => {
+      const receivers =
+        this.mediaLink?.pc.getReceivers().filter((receiver) => receiver.track.readyState === 'live') ?? [];
+      const results = receivers.map((receiver) => setReceiverBuffer(receiver, this.playbackBufferMs));
+      if (results.some(Boolean)) this.receiverBufferTouched = true;
+      const ok = results.length > 0 && results.every(Boolean);
+      if (!ok && this.playbackBufferMs) {
+        for (const receiver of receivers) setReceiverBuffer(receiver, 0);
+        this.playbackBufferMs = 0;
+      }
+      return ok;
+    })();
+    this.patch({ stableBuffer: supported && this.playbackBufferMs > 0 });
+    toast(
+      supported
+        ? this.playbackBufferMs
+          ? '平稳模式：缓冲目标约 1 秒'
+          : '已切换实时模式，可点⟳追赶最新画面'
+        : '当前浏览器不支持缓冲目标设置，保持自动缓冲',
+    );
+  }
+
+  /** 让播放器重新挂载视频源，尽量甩掉积累的延迟 */
+  async catchUpToLive(video: HTMLVideoElement | null): Promise<void> {
+    if (!video || !(video.srcObject instanceof MediaStream)) {
+      toast('收到房主画面后才能同步');
+      return;
+    }
+    this.playbackBufferMs = 0;
+    this.applyBuffer();
+    const stream = video.srcObject;
+    video.srcObject = null;
+    video.srcObject = stream;
+    try {
+      await video.play();
+      toast('已切回实时模式，正在追赶最新画面');
+    } catch {
+      this.showOverlay({
+        kind: 'tap-to-play',
+        title: '点击继续播放',
+        text: '同步后需要点一下恢复播放',
+        action: 'play',
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------- 源视频
+
+  private markPlaybackUnavailable(message: string): void {
+    window.clearTimeout(this.playbackPendingTimer);
+    this.patch({
+      playback: {
+        available: false,
+        paused: null,
+        reason: 'unavailable',
+        message,
+        at: Date.now(),
+        pending: false,
+      },
+      sourceStatus: `源控制：${message}`,
+    });
+  }
+
+  requestSourcePlayback(): void {
+    const playback = this.snapshot.playback;
+    if (playback.pending) return;
+
+    if (!playback.available) {
+      toast(playback.message ?? PLAYBACK_UNAVAILABLE_MESSAGE, 6000);
+      return;
+    }
+
+    const action = playback.paused === true ? 'play' : playback.paused === false ? 'pause' : 'toggle';
+    this.send({ type: 'playback-command', action });
+    this.patch({ playback: { ...playback, pending: true } });
+    window.clearTimeout(this.playbackPendingTimer);
+    this.playbackPendingTimer = window.setTimeout(() => {
+      this.patch({ playback: { ...this.snapshot.playback, pending: false } });
+      toast('房主端没有确认源视频状态，请稍后再试', 5000);
+    }, 6000);
+  }
+
+  // ---------------------------------------------------------------- 麦克风 / 摄像头
+
+  async toggleMic(): Promise<void> {
+    if (typeof navigator.mediaDevices?.getUserMedia !== 'function') {
+      toast('当前浏览器不支持麦克风采集（需要 https）');
+      return;
+    }
+    if (this.mic.isOpen) {
+      this.mic.setMuted(!this.mic.muted);
+      this.send({ type: 'voice-state', on: !this.mic.muted });
+      this.patch({ micOpen: true, micMuted: this.mic.muted });
+      return;
+    }
+    try {
+      await this.mic.open();
+      this.resyncOutbound();
+      this.send({ type: 'voice-state', on: true });
+      this.patch({ micOpen: true, micMuted: false });
+      toast('已开麦 —— 建议戴耳机，否则对方会听到回声');
+    } catch (err) {
+      toast(`麦克风打开失败：${(err as Error).message}`);
+    }
+  }
+
+  async toggleCamera(): Promise<void> {
+    if (typeof navigator.mediaDevices?.getUserMedia !== 'function') {
+      toast('当前浏览器不支持摄像头采集（需要 https）');
+      return;
+    }
+    if (this.camera.isOpen) {
+      const next = !this.camera.enabled;
+      this.camera.setEnabled(next);
+      this.send({ type: 'camera-state', on: next });
+      this.patch({ cameraEnabled: next });
+      return;
+    }
+    try {
+      const track = await this.camera.open();
+      this.localCameraStream = new MediaStream([track]);
+      this.resyncOutbound();
+      this.send({ type: 'camera-state', on: true });
+      this.patch({ cameraOpen: true, cameraEnabled: true });
+    } catch (err) {
+      toast(`摄像头打开失败：${(err as Error).message}`);
+    }
+  }
+
+  setVolume(value: number): void {
+    const volume = Math.min(1, Math.max(0, value));
+    localStorage.setItem(VOLUME_KEY, String(volume));
+    this.patch({ volume });
+  }
+
+  markVoicePlayable(): void {
+    if (this.snapshot.voiceBlocked) this.patch({ voiceBlocked: false });
+  }
+
+  /** 浏览器拦下了语音自动播放：页面上给个按钮让用户点一下 */
+  markVoiceBlocked(): void {
+    if (!this.snapshot.voiceBlocked) this.patch({ voiceBlocked: true });
+  }
+
+  // ---------------------------------------------------------------- 聊天
+
+  sendChat(text: string, asDanmaku: boolean): boolean {
+    if (!(this.signaling?.isOpen && this.snapshot.hostOnline)) {
+      toast('对方不在线，消息没发出去，输入已保留');
+      return false;
+    }
+    const message = this.chat?.add(text);
+    if (!message) return false;
+    this.send({ type: 'chat', text: message.text, at: message.at, danmaku: asDanmaku });
+    return true;
+  }
+
+  markChatRead(): void {
+    if (this.snapshot.chatUnread !== 0) this.patch({ chatUnread: 0 });
+  }
+
+  // ---------------------------------------------------------------- 消息
+
+  private renderStats(stats: PeerStats): void {
+    this.sentWidth = stats.width ?? this.sentWidth;
+    this.sentHeight = stats.height ?? this.sentHeight;
+    this.renderQualityInfo();
+    const parts = [this.playbackBufferMs ? '稳定' : '实时'];
+    if (stats.width && stats.height) parts.push(`${stats.width}×${stats.height}`);
+    if (stats.fps !== undefined) parts.push(`${Math.round(stats.fps)}fps`);
+    if (stats.inBitrateBps !== undefined) parts.push(formatBitrate(stats.inBitrateBps));
+    if (stats.lossPct !== undefined && stats.lossPct > 1) parts.push(`丢包 ${stats.lossPct.toFixed(1)}%`);
+    this.patch({ statsText: parts.join(' · ') });
+  }
+
+  private renderQualityInfo(): void {
+    const parts = [
+      `房主采集：${this.sourceWidth && this.sourceHeight ? `${this.sourceWidth}×${this.sourceHeight}` : '等待数据'}`,
+      `编码发送：${this.sentWidth && this.sentHeight ? `${this.sentWidth}×${this.sentHeight}` : '等待数据'}`,
+    ];
+    if (this.qualityLimitation === 'bandwidth') parts.push('发送端正在受网络带宽限制。');
+    if (this.qualityLimitation === 'cpu') parts.push('发送端正在受编码性能限制。');
+    this.patch({ qualityInfo: parts.join('\n') });
+  }
+
+  private handleMessage(msg: AnyMessage): void {
+    switch (msg.type) {
+      case 'hello':
+        if (msg.role === 'viewer' && this.roomId) {
+          sessionStorage.setItem(VIEWER_ID_KEY + this.roomId, msg.viewerId);
+          this.signaling?.setViewerId(msg.viewerId);
+        }
+        this.send({ type: 'quality-request', quality: 'auto' });
+        this.patch({ hostOnline: msg.peerOnline });
+        if (msg.peerOnline) {
+          this.setStatus('等待画面', 'warn');
+          this.hideOverlay();
+          this.resyncOutbound();
+        } else {
+          this.markPlaybackUnavailable('房主还没开播，源控制暂不可用');
+          this.showOverlay({
+            kind: 'waiting-host',
+            title: '房主还没开播',
+            text: '房间存在，等房主开始共享后画面会自动出现',
+            hint: '这个页面会保持连接，不用刷新。',
+          });
+        }
+        break;
+
+      case 'quality-state':
+        this.sourceWidth = msg.sourceWidth;
+        this.sourceHeight = msg.sourceHeight;
+        if (msg.sentWidth) this.sentWidth = msg.sentWidth;
+        if (msg.sentHeight) this.sentHeight = msg.sentHeight;
+        this.qualityLimitation = msg.limitation ?? '';
+        this.renderQualityInfo();
+        break;
+
+      case 'playback-state':
+        if (!isPlaybackState(msg)) break;
+        window.clearTimeout(this.playbackPendingTimer);
+        this.patch({
+          playback: {
+            available: msg.available,
+            paused: msg.paused,
+            reason: msg.reason,
+            ...(msg.message ? { message: msg.message } : {}),
+            at: msg.at,
+            pending: false,
+          },
+          sourceStatus: msg.available
+            ? msg.paused
+              ? '源控制：源视频已暂停'
+              : '源控制：源视频播放中'
+            : `源控制：${msg.message ?? PLAYBACK_UNAVAILABLE_MESSAGE}`,
+        });
+        break;
+
+      case 'host-online':
+        this.send({ type: 'quality-request', quality: 'auto' });
+        this.patch({ hostOnline: true });
+        this.hideOverlay();
+        this.resyncOutbound();
+        break;
+
+      case 'host-offline':
+        this.patch({ hostOnline: false });
+        this.teardownLinks();
+        this.setStatus('房主离线', 'bad');
+        this.markPlaybackUnavailable('房主离线，源控制暂不可用');
+        this.showOverlay({
+          kind: 'host-left',
+          title: '房主已离开',
+          text: '房间还在，等房主重新开播就会自动恢复',
+          hint: '页面会保持连接，不需要刷新。',
+        });
+        break;
+
+      case 'viewer-kicked':
+        this.patch({ hostOnline: false });
+        this.teardownLinks();
+        this.setStatus('已被移出房间', 'bad');
+        this.markPlaybackUnavailable('已离开房间，源控制不可用');
+        this.signaling?.close();
+        this.showOverlay({
+          kind: 'kicked',
+          title: '你已被移出房间',
+          text: '房主把你移出了这个房间，页面不会自动重连。',
+          hint: '如果需要继续观看，请让房主重新邀请你。',
+        });
+        break;
+
+      case 'offer':
+        void this.ensureLink(msg.channel).handleMessage(msg);
+        break;
+
+      case 'answer':
+      case 'ice':
+      case 'renegotiate': {
+        const link =
+          msg.channel === 'voice' ? this.voiceLink : msg.channel === 'camera' ? this.cameraLink : this.mediaLink;
+        void link?.handleMessage(msg);
+        break;
+      }
+
+      case 'voice-state':
+        this.patch({
+          voice: msg.on
+            ? { text: '对方正在说话', kind: 'ok' }
+            : { text: '对方已静音', kind: '' },
+        });
+        break;
+
+      case 'camera-state':
+        this.patch({ remoteCameraMuted: !msg.on });
+        break;
+
+      case 'chat': {
+        const message = this.chat?.receive(msg.text, msg.at);
+        if (message && !this.chatOpen) this.patch({ chatUnread: this.snapshot.chatUnread + 1 });
+        if (message && msg.danmaku) this.onDanmaku?.(message.text);
+        break;
+      }
+
+      case 'bye':
+        if (!msg.channel || msg.channel === 'media') {
+          this.closeLink('media');
+          this.setStatus('房主已停止共享', '');
+          this.markPlaybackUnavailable('房主已停止共享，源控制暂不可用');
+          this.showOverlay({
+            kind: 'host-stopped',
+            title: '房主已停止共享',
+            text: '房间还在，等房主重新开始共享，画面会自动恢复',
+            hint: '页面会保持连接，不需要刷新。',
+          });
+        }
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  /** 供 UI 判断新消息/红点用的抖动清理 */
+  disposeTimers(): void {
+    window.clearTimeout(this.playbackPendingTimer);
+    window.clearTimeout(this.sourceBadgeTimer);
+  }
+}
