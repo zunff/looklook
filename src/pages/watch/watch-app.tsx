@@ -21,6 +21,7 @@ import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
 import { StatusPill } from '@/components/status-pill';
 import { canControlElementVolume } from '@/client/media-capabilities';
+import { VolumeGain } from '@/client/volume-gain';
 import { composerPlacement } from '@/client/message-composer';
 import { parseRoomId } from '@/shared/protocol';
 import { ViewerSession } from '@/session/viewer-session';
@@ -50,6 +51,10 @@ export function WatchApp() {
   const [pipHidden, setPipHidden] = React.useState(false);
   const [immersive, setImmersive] = React.useState(false);
   const [landscape, setLandscape] = React.useState(false);
+  // iOS 上媒体元素音量只读：改用 Web Audio 增益控制，失败才退回提示
+  const volumeControllable = React.useMemo(() => canControlElementVolume(), []);
+  const [gain] = React.useState(() => new VolumeGain(!volumeControllable));
+  const [gainReady, setGainReady] = React.useState(volumeControllable);
   const { idle, bump, hideNow, setPinned } = useIdleTimer(3200);
 
   React.useEffect(() => {
@@ -98,7 +103,8 @@ export function WatchApp() {
     if (video) video.volume = state.volume;
     const audio = audioRef.current;
     if (audio) audio.volume = state.volume;
-  }, [state.volume]);
+    gain.setVolume(state.volume);
+  }, [gain, state.volume]);
 
   React.useEffect(() => {
     const audio = audioRef.current;
@@ -172,8 +178,6 @@ export function WatchApp() {
 
   const busyPanels = chatOpen || statsOpen || volumeOpen || composerOpen;
 
-  // iOS 上媒体元素音量只读，手势改了也没用，只能如实提示
-  const volumeControllable = React.useMemo(() => canControlElementVolume(), []);
 
   // 摄像头关了就是 null，小窗不再留空框
   const remotePipStream = state.remoteCameraMuted ? null : session.remoteCameraStream;
@@ -203,6 +207,16 @@ export function WatchApp() {
 
   const onVideoPointerDown = (event: React.PointerEvent<HTMLVideoElement>): void => {
     if (event.pointerType !== 'touch' || state.overlay || busyPanels) return;
+    // iOS：借这次手势把增益图拉起来，后面滑动才有意义
+    if (!volumeControllable) {
+      void gain.ensure().then((ok) => {
+        if (!ok) return;
+        gain.route(videoRef.current);
+        gain.route(audioRef.current);
+        gain.setVolume(session.getSnapshot().volume);
+        setGainReady(true);
+      });
+    }
     const rect = event.currentTarget.getBoundingClientRect();
     const side = event.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
     gesture.current = {
@@ -235,13 +249,11 @@ export function WatchApp() {
       const value = Math.min(1, Math.max(0.2, next));
       setBrightness(value);
       showHud('brightness', value);
-    } else if (volumeControllable) {
+    } else {
       const value = Math.min(1, Math.max(0, next));
       session.setVolume(value);
-      showHud('volume', value);
-    } else {
-      // iOS：网页改不了媒体音量，别假装调了
-      showHud('system', 0);
+      // 增益图没起来就别假装调了
+      showHud(volumeControllable || gainReady ? 'volume' : 'system', value);
     }
   };
 
@@ -395,7 +407,7 @@ export function WatchApp() {
           data-panel
           className="absolute right-3 top-[calc(56px+var(--safe-top))] z-[26] flex w-[min(260px,calc(100%-24px))] items-center gap-2.5 rounded-md border border-border-2 bg-surface/96 p-3.5 shadow-float backdrop-blur-xl"
         >
-          {volumeControllable ? (
+          {volumeControllable || gainReady ? (
             <>
               <span className="shrink-0 text-[12px] text-muted">对方音量</span>
               <Slider
