@@ -121,6 +121,9 @@ export class Mic {
    */
   private async applyGain(stream: MediaStream): Promise<void> {
     this.teardownGain();
+    // 电平表跟着旧上下文一起废了，重建（见下面的 finally）
+    this.level?.dispose();
+    this.level = null;
     try {
       const Ctor =
         window.AudioContext ??
@@ -168,6 +171,10 @@ export class Mic {
       };
     } catch {
       this.teardownGain();
+    } finally {
+      // 电平表尽量复用处理链的上下文：iOS 一页只给几个 AudioContext，
+      // 每处单开一个很容易把别的（输出音量那条）挤掉
+      this.level ??= new AudioLevel(stream, this.ctx);
     }
   }
 
@@ -212,9 +219,9 @@ export class Mic {
     this.track = track;
     this.mutedState = false;
     this.level?.dispose();
-    this.level = new AudioLevel(stream);
+    this.level = null;
 
-    // 在开麦这次点击里建增益图（iOS 只认手势）
+    // 在开麦这次点击里建增益图（iOS 只认手势）；电平表在里头一起重建
     await this.applyGain(stream);
 
     track.addEventListener('ended', () => {

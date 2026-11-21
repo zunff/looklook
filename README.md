@@ -206,20 +206,37 @@ camera 连接（外加一条 voice 连接），谁开摄像头/麦克风就只�
 - **完美协商（perfect negotiation）**。观众开麦时也要主动发起 offer，所以两侧可能撞车；
   观众一侧是 `polite`，冲突时回滚自己、接受房主的 offer。
 - **现在是人人都能听见人人**：观众开麦之后，房主和其他观众都能听到（不只是房主）。
-  页面上一个人一个 `<audio>`，音量统一由 `RemoteVoices` 控制。
+  一个人一路：桌面 / Android 用 `<audio>` 播，iOS 直接接进 Web Audio 图（见下面「音量」那节）。
 - **三个人以上一定要戴耳机**。外放时每个人的麦克风都会把别人的声音收进去，
   回声消除只能处理一部分，人越多越糊。
 
-### 音量：iOS 上的两条 Web Audio 链路
+### 音量：iOS 上为什么不碰媒体元素
 
-`HTMLMediaElement.volume` 在 iOS Safari 里是只读的，赋值被静默忽略，所以音量分两套：
+`HTMLMediaElement.volume` 在 iOS Safari 里是只读的，赋值被静默忽略。而媒体元素里放的是
+WebRTC 远端流时还有第二个坑：`createMediaElementSource()` 拿不到声音（WebKit 里远端流的
+音频不走元素那条管线），于是「接进增益图调音量」的结果是**直接没声**，而且往往要手动切
+一次后台再回来才恢复。
 
-| 想调什么 | 桌面 / Android | iOS |
+所以 iOS 上干脆不碰元素，而是把 `MediaStream` 直接接进增益图（`src/client/volume-gain.ts`）：
+
+| | 桌面 / Android | iOS |
 | --- | --- | --- |
-| 听到的声音（对方语音 / 视频） | 元素 `.volume` | 接进 `GainNode`（`src/client/volume-gain.ts`） |
-| 我说话的声音（对方听到的） | `createMediaStreamSource → GainNode → MediaStreamDestination`，发出去的是处理后的轨道（`src/client/mic.ts`） | 同上 |
+| 听到的声音（对方语音 / 视频） | 媒体元素 `.volume` | `MediaStream → GainNode → destination`，元素 `muted` 只当屏幕用 |
+| 我说话的声音（对方听到的） | `createMediaStreamSource → GainNode → MediaStreamDestination`（`src/client/mic.ts`） | 同上 |
 
-两条链路都必须在用户手势里 `resume()`，起不来就退回原始路径，绝不出现「接了增益图没声音」。
+这条路顺带绕开了移动端的自动播放限制：上下文在手势里 `resume()` 过之后就能一直播，
+不用再指望「先创建的 `<audio>` 等着被解锁」。代价是上下文没起来之前一点声音都没有，
+所以：
+
+- 任何一次 `pointerdown` / `touchend` 都会顺手把上下文拉起来（`src/ui/use-web-audio.ts`）；
+- 切后台、来电之后上下文会被系统挂起，`visibilitychange` 回来时 resume **并重建整张图**
+  （iOS 上旧的源节点经常再也出不了声，这就是「切一次后台才有声音」的来源）；
+- 实在起不来就把元素 `muted` 摘掉、退回系统音量键，绝不出现「接了图却没声音」。
+
+一个页面只用两三个 `AudioContext`：输出增益一个，说话检测（`SpeechDuck`）一个，
+麦克风处理一个。iOS 给的数量有限，一路语音开一个很容易把输出那条挤掉 —— 那同样表现为
+「突然没声音」。电平表也复用所在链路的上下文。
+
 两个值分别存在 `looklook.volume` 和 `looklook.micGain`，下次进来不用重调。
 
 **麦克风增益 ≠ 降噪。** 调到 100% 以上会把底噪一起放大，真正的约束在采集时：
@@ -229,8 +246,10 @@ camera 连接（外加一条 voice 连接），谁开摄像头/麦克风就只�
 ### 对方说话时自动压低视频
 
 观众端拿对方语音流喂一个 `AnalyserNode`（只接分析器，不接 destination，否则自己听到回声），
-`SpeechGate` 用带滞回的能量判决出「在说话 / 安静」，再把 `<video>` 的增益乘到 0.22，
+`SpeechGate` 用带滞回的能量判决出「在说话 / 安静」，再把画面的增益乘到 0.22，
 对方停下 500ms 后 240ms 斜坡恢复。开关在音量浮层里，存 `looklook.duck`。
+
+压低的是「画面那一路」，语音那一路不跟着变（iOS 上是 `setStreamFactor` 按流分别调）。
 
 房主端不做这件事：房主听到的视频声来自被共享的标签页本身，不经过我们的页面，压不了。
 
@@ -242,6 +261,9 @@ camera 连接（外加一条 voice 连接），谁开摄像头/麦克风就只�
 2. **不能在对方上线之前发 offer。** 信令服务器只是往对端的 socket 转发，对端还没连上时
    消息会被直接丢掉，而且**不会补发**。如果房主先开麦、对方后进房间，那个 offer
    就永远消失了。所以所有出站轨道都要等 `peerOnline` 之后再 `resyncOutbound()`。
+3. **iOS 上别用 `createMediaElementSource()` 接远端流。** 元素里放的是 WebRTC 流时这个
+   节点拿不到声音，接上去反而把声音接没了，而且只有切一次后台才恢复 —— 看着像「自动播放
+   被拦」，其实是这条链路压根不通。iOS 上老老实实 `createMediaStreamSource(stream)`。
 
 顺带一提，`display: none` 的 `<audio>` 在 Chrome 里能播，但为了稳妥（也方便以后加音量条）
 这里用的是「渲染但不可见」的写法。
@@ -546,9 +568,10 @@ src/client/rtc.ts            PeerLink：一条 PC = 一个通道，完美协商 
 src/client/signaling.ts      带重连的 WebSocket 客户端
 src/client/mic.ts            麦克风采集
 src/client/camera.ts         摄像头采集（画中画，低码率）
-src/client/audio-level.ts    实时音量分析（电平条 + 静音检测共用）
-src/client/volume-gain.ts    输出音量：iOS 上把媒体元素接进 GainNode
+src/client/audio-level.ts    实时音量分析（电平条 + 静音检测共用，可复用别人的上下文）
+src/client/volume-gain.ts    输出音量：iOS 上把 MediaStream 接进 GainNode 当混音台
 src/client/speech-duck.ts    对方语音流上挂分析器，检测到说话就让视频让路
+src/ui/use-web-audio.ts      手势/回到前台时解锁 + 重建音频图
 src/client/speech-gate.ts    「说话 / 安静」判决器（纯逻辑，带单测）
 src/client/capture-audio.ts  采集音频诊断：区分「没轨道」/「选错共享对象」/「静音」
 src/client/source-control.ts 房主页 ↔ 源控制扩展桥接的页面侧客户端

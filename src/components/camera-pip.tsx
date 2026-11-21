@@ -92,7 +92,8 @@ export function CameraPip({
         ref={videoRef}
         autoPlay
         playsInline
-        muted={active.id === 'self'}
+        // 摄像头这条路只传画面；静音只是为了让 iOS/Chrome 放行自动播放
+        muted
         className={cn('size-full object-cover', active.id === 'self' && '-scale-x-100')}
       />
 

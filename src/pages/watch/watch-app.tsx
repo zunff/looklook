@@ -26,6 +26,7 @@ import { MicMeter } from '@/components/mic-meter';
 import { StatusPill } from '@/components/status-pill';
 import { canControlElementVolume } from '@/client/media-capabilities';
 import { SpeechDuck } from '@/client/speech-duck';
+import { useWebAudio } from '@/ui/use-web-audio';
 import { VolumeGain } from '@/client/volume-gain';
 import { composerPlacement } from '@/client/message-composer';
 import { parseRoomId } from '@/shared/protocol';
@@ -63,10 +64,11 @@ export function WatchApp() {
   const [pipHidden, setPipHidden] = React.useState(false);
   const [immersive, setImmersive] = React.useState(false);
   const [landscape, setLandscape] = React.useState(false);
-  // iOS 上媒体元素音量只读：改用 Web Audio 增益控制，失败才退回提示
+  // iOS 上媒体元素音量只读，远端流的声音还得绕开元素本身：改走 Web Audio 增益图
   const volumeControllable = React.useMemo(() => canControlElementVolume(), []);
   const [gain] = React.useState(() => new VolumeGain(!volumeControllable));
-  const [gainReady, setGainReady] = React.useState(volumeControllable);
+  // routed：声音走增益图（iOS）；ready：图真的在跑，音量确实能调
+  const { routed: webAudio, ready: gainReady, unlock } = useWebAudio(gain);
   // 对方一说话就把视频压下去，省得字幕/台词听不清
   const [duckOn, setDuckOn] = React.useState(loadDuckOn);
   const [peerSpeaking, setPeerSpeaking] = React.useState(false);
@@ -114,26 +116,33 @@ export function WatchApp() {
     if (!video) return;
     if (!state.hasMedia) {
       video.srcObject = null;
+      gain.retain('media', []);
       return;
     }
     video.srcObject = session.mediaStream;
+    // iOS：声音从增益图出，元素本身静音只当屏幕用
+    gain.attach(session.mediaStream, 'media');
+    gain.setStreamFactor(session.mediaStream, duckFactor.current);
     video.volume = Math.min(1, session.getSnapshot().volume * duckFactor.current);
     video.play().then(
       () => session.hideOverlay(),
       // 移动端 Safari 必然走到这里：手势早已过期。给一个真按钮，别留黑屏。
       () => session.markTapToPlay(),
     );
-  }, [session, state.hasMedia]);
+  }, [gain, session, state.hasMedia]);
 
   const applyOutputVolume = React.useCallback(() => {
     const base = session.getSnapshot().volume;
     const video = videoRef.current;
-    const ducked = Math.min(1, Math.max(0, base * duckFactor.current));
-    if (video) {
-      video.volume = ducked;
-      gain.setVolumeFor(video, ducked);
+    if (webAudio) {
+      // 语音跟总音量走，画面再乘上「对方说话」的压低系数
+      gain.setVolume(base);
+      gain.setStreamFactor(session.mediaStream, duckFactor.current);
+      return;
     }
-  }, [gain, session]);
+    const ducked = Math.min(1, Math.max(0, base * duckFactor.current));
+    if (video) video.volume = ducked;
+  }, [gain, session, webAudio]);
 
   React.useEffect(() => {
     applyOutputVolume();
@@ -161,6 +170,8 @@ export function WatchApp() {
     duck.attach(duckOn ? voiceSources.map((source) => source.stream) : []);
     return () => duck.attach([]);
   }, [duck, duckOn, voiceSources]);
+
+  React.useEffect(() => () => duck.dispose(), [duck]);
 
   React.useEffect(() => {
     try {
@@ -258,16 +269,7 @@ export function WatchApp() {
   const onVideoPointerDown = (event: React.PointerEvent<HTMLVideoElement>): void => {
     if (event.pointerType !== 'touch' || state.overlay || busyPanels) return;
     // iOS：借这次手势把增益图拉起来，后面滑动才有意义
-    if (!volumeControllable) {
-      void gain.ensure().then((ok) => {
-        if (!ok) return;
-        gain.route(videoRef.current);
-        voicesRef.current?.routeAll();
-        voicesRef.current?.playAll();
-        applyOutputVolume();
-        setGainReady(true);
-      });
-    }
+    unlock();
     duck.resume();
     const rect = event.currentTarget.getBoundingClientRect();
     const side = event.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
@@ -334,6 +336,8 @@ export function WatchApp() {
         autoPlay
         playsInline
         disablePictureInPicture
+        // 声音走 Web Audio 图时元素必须静音，否则会听到两份
+        muted={webAudio}
         onPointerDown={onVideoPointerDown}
         onPointerMove={onVideoPointerMove}
         onPointerUp={onVideoPointerUp}
@@ -380,6 +384,7 @@ export function WatchApp() {
         sources={voiceSources}
         volume={state.volume}
         gain={gain}
+        webAudio={webAudio}
         onPlayable={markVoicePlayable}
         onBlocked={markVoiceBlocked}
       />

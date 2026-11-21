@@ -171,6 +171,8 @@ export class HostSession {
   private cameras = new Map<string, RemoteCamera>();
   /** 观众语音：viewerId → 流（可能同时有好几个人在说） */
   private voices = new Map<string, MediaStream>();
+  /** 上一次通知出去的语音流，用来发现「人没变但流换了」 */
+  private lastVoiceStreams: Array<MediaStream | null> = [];
 
   // ---------------------------------------------------------------- 订阅
 
@@ -867,8 +869,14 @@ export class HostSession {
     const ids = [...this.voices.keys()].sort();
     const current = this.snapshot.voicePeers;
     const same = current.length === ids.length && current.every((id, i) => id === ids[i]);
-    if (same) return;
-    this.patch({ voicePeers: ids, remoteVoiceReady: ids.length > 0 });
+    // 人没变、流对象换了（重连、换链路）也得通知一次，否则页面还在播死掉的流
+    const streams = ids.map((id) => this.voices.get(id) ?? null);
+    const streamsSame =
+      streams.length === this.lastVoiceStreams.length &&
+      streams.every((stream, i) => stream === this.lastVoiceStreams[i]);
+    if (same && streamsSame) return;
+    this.lastVoiceStreams = streams;
+    this.patch({ voicePeers: [...ids], remoteVoiceReady: ids.length > 0 });
   }
 
   voiceStreamOf(viewerId: string): MediaStream | null {

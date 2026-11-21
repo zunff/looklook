@@ -8,11 +8,6 @@ export interface VoiceSource {
 }
 
 export interface RemoteVoicesHandle {
-  /**
-   * 用户手势里调用：把每个 <audio> 接进增益图。
-   * iOS 上不接图就调不了音量（元素 volume 是只读的）。
-   */
-  routeAll(): void;
   /** 被浏览器拦下自动播放之后，用户点一下恢复 */
   playAll(): void;
 }
@@ -21,14 +16,18 @@ export interface RemoteVoicesHandle {
  * 多路远端语音的播放器。
  *
  * 观众之间互通之后，同一个页面上可能同时有房主 + 好几个观众在说话，
- * 所以一个人一个 <audio>。音量统一走这里的 volume，避免各处各调一套。
+ * 所以一个人一路。两种播法：
+ *
+ *   - 桌面 / Android：一个 `<audio>` 播一路，音量走元素 `.volume`；
+ *   - iOS：`<audio>` 完全不参与，语音流直接接进 Web Audio 增益图
+ *     （见 `volume-gain.ts`）。iOS 上媒体元素的远端流既调不了音量，
+ *     又会被自动播放策略卡住，绕开它反而最省事。
  */
 /**
  * 槽位数固定，元素从一开始就挂在 DOM 里。
  *
- * 这不是洁癖：iOS Safari 只肯给「页面加载时就存在、并且在手势里被激活过」的
- * 媒体元素放行自动播放，动态 new 出来的 <audio> 在语音到达时 play() 会被拒，
- * 表现就是「人明明在说话，这边一点声音都没有」。
+ * 这是给「元素播」那条路准备的：换流时复用同一个元素，不会因为动态 new
+ * 出来的 `<audio>` 没被手势激活过而被自动播放策略拒掉。
  */
 const SLOTS = 4;
 
@@ -38,29 +37,34 @@ export const RemoteVoices = React.forwardRef<
     sources: VoiceSource[];
     volume: number;
     gain: VolumeGain;
+    /** true：声音走 Web Audio 图（iOS），`<audio>` 不挂流 */
+    webAudio: boolean;
     /** 有任意一路真的播起来了 */
     onPlayable: () => void;
     /** 被浏览器拦下自动播放 */
     onBlocked: () => void;
   }
->(function RemoteVoices({ sources, volume, gain, onPlayable, onBlocked }, ref) {
+>(function RemoteVoices({ sources, volume, gain, webAudio, onPlayable, onBlocked }, ref) {
   const els = React.useRef(new Map<string, HTMLAudioElement>());
 
   const applyVolume = React.useCallback(() => {
-    for (const el of els.current.values()) {
-      el.volume = volume;
-      gain.setVolumeFor(el, volume);
+    if (webAudio) {
+      // 语音不跟着画面压低，只跟总音量
+      gain.setVolume(volume);
+      return;
     }
-  }, [gain, volume]);
+    for (const el of els.current.values()) el.volume = volume;
+  }, [gain, volume, webAudio]);
 
   React.useImperativeHandle(
     ref,
     () => ({
-      routeAll: () => {
-        for (const el of els.current.values()) gain.route(el);
-        applyVolume();
-      },
       playAll: () => {
+        if (webAudio) {
+          // 图没起来就没得播，交给页面上的「点一下恢复」
+          void gain.ensure();
+          return;
+        }
         for (const el of els.current.values()) {
           void el
             .play()
@@ -69,11 +73,18 @@ export const RemoteVoices = React.forwardRef<
         }
       },
     }),
-    [applyVolume, gain, onBlocked, onPlayable],
+    [gain, onBlocked, onPlayable, webAudio],
   );
 
-  // 槽位 i 放第 i 路语音；多余的元素 srcObject 置空，不会出声
+  // 元素播放这条路：槽位 i 放第 i 路语音，多余的元素 srcObject 置空，不会出声
   React.useEffect(() => {
+    if (webAudio) {
+      // iOS 走增益图，元素别抢声音
+      for (const el of els.current.values()) {
+        if (el.srcObject) el.srcObject = null;
+      }
+      return;
+    }
     for (let index = 0; index < SLOTS; index += 1) {
       const el = els.current.get(String(index));
       if (!el) continue;
@@ -88,7 +99,16 @@ export const RemoteVoices = React.forwardRef<
         .then(() => onPlayable())
         .catch(() => onBlocked());
     }
-  }, [sources, onBlocked, onPlayable]);
+  }, [sources, webAudio, onBlocked, onPlayable]);
+
+  // iOS：每一路语音直接接进增益图（幂等，换流/关麦自己会拆）
+  React.useEffect(() => {
+    if (!webAudio) return;
+    gain.retain(
+      'voice',
+      sources.map((source) => source.stream),
+    );
+  }, [gain, sources, webAudio]);
 
   React.useEffect(() => {
     applyVolume();

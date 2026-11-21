@@ -6,22 +6,30 @@
  */
 export class AudioLevel {
   private ctx: AudioContext | null = null;
+  /** 上下文是不是自己建的（自己建的才负责关） */
+  private ownCtx = false;
   private analyser: AnalyserNode | null = null;
   private buffer: Uint8Array<ArrayBuffer> | null = null;
 
-  constructor(stream: MediaStream | null) {
+  /**
+   * `shared` 传进来就复用别人的 AudioContext。
+   * iOS Safari 一页只给几个上下文，一路语音建一个很容易把预算吃光，
+   * 到时候先建的那个（输出音量那条）反而被挂起 —— 表现就是突然没声音。
+   */
+  constructor(stream: MediaStream | null, shared?: AudioContext | null) {
     if (!stream) return;
     try {
-      const ctx = new AudioContext();
+      const ctx = shared ?? new AudioContext();
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512;
       source.connect(analyser);
 
       this.ctx = ctx;
+      this.ownCtx = !shared;
       this.analyser = analyser;
       this.buffer = new Uint8Array(new ArrayBuffer(analyser.fftSize));
-      void ctx.resume();
+      if (this.ownCtx) void ctx.resume();
     } catch {
       // 没有 AudioContext 不影响主流程，只是没有电平条
       this.ctx = null;
@@ -36,7 +44,8 @@ export class AudioLevel {
 
   /** iOS 上上下文可能是 suspended，用户点一下屏幕再调这个 */
   resume(): void {
-    void this.ctx?.resume().catch(() => {});
+    if (!this.ctx) return;
+    void this.ctx.resume().catch(() => {});
   }
 
   sample(): number {
@@ -57,10 +66,11 @@ export class AudioLevel {
   }
 
   dispose(): void {
-    const ctx = this.ctx;
+    const ctx = this.ownCtx ? this.ctx : null;
     this.analyser = null;
     this.buffer = null;
     this.ctx = null;
+    this.ownCtx = false;
     if (ctx) void ctx.close().catch(() => {});
   }
 }

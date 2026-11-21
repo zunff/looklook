@@ -170,6 +170,8 @@ export class ViewerSession {
   localCameraStream: MediaStream | null = null;
   /** 远端语音：'host' 或别的观众的 viewerId */
   private voices = new Map<string, MediaStream>();
+  /** 上一次通知出去的语音流，用来发现「人没变但流换了」 */
+  private lastVoiceStreams: Array<MediaStream | null> = [];
   /** 观众 ↔ 观众 的语音直连 */
   private peerVoiceLinks = new Map<string, PeerLink>();
 
@@ -482,8 +484,15 @@ export class ViewerSession {
     );
     const current = this.snapshot.voicePeers;
     const same = current.length === ids.length && current.every((id, i) => id === ids[i]);
-    if (same) return;
-    this.patch({ voicePeers: ids, remoteVoiceReady: this.voices.has('host') });
+    // 人没变、流对象换了（重连、换链路）也得通知一次：
+    // 页面那边只按 voicePeers 这个数组算 sources，不通知就一直在播已经死掉的流
+    const streams = ids.map((id) => this.voices.get(id) ?? null);
+    const streamsSame =
+      streams.length === this.lastVoiceStreams.length &&
+      streams.every((stream, i) => stream === this.lastVoiceStreams[i]);
+    if (same && streamsSame) return;
+    this.lastVoiceStreams = streams;
+    this.patch({ voicePeers: [...ids], remoteVoiceReady: this.voices.has('host') });
   }
 
   voiceStreamOf(id: string): MediaStream | null {

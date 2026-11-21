@@ -26,6 +26,7 @@ import { StatusPill } from '@/components/status-pill';
 import { isDocPipSupported, openDocPip } from '@/client/docpip';
 import { canControlElementVolume } from '@/client/media-capabilities';
 import { VolumeGain } from '@/client/volume-gain';
+import { useWebAudio } from '@/ui/use-web-audio';
 import type { HostSession, HostSnapshot } from '@/session/host-session';
 import { Button } from '@/ui/button';
 import { Select } from '@/ui/input';
@@ -67,10 +68,10 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
     [session, state.voicePeers],
   );
 
-  // iOS 上 <audio>.volume 写不动，只能走 Web Audio；桌面端照旧
+  // iOS 上 <audio>.volume 写不动、媒体元素里的远端流还出不了声，只能走 Web Audio；桌面端照旧
   const volumeControllable = React.useMemo(() => canControlElementVolume(), []);
   const [gain] = React.useState(() => new VolumeGain(!volumeControllable));
-  const [gainReady, setGainReady] = React.useState(volumeControllable);
+  const { routed: webAudio, ready: gainReady, unlock } = useWebAudio(gain);
 
   // 观众发来的弹幕走这里飘
   React.useEffect(() => {
@@ -327,14 +328,7 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
         }}
         onShowSettings={() => {
           // 借这次点击把增益图拉起来，iOS 只认手势
-          if (!volumeControllable) {
-            void gain.ensure().then((ok: boolean) => {
-              if (!ok) return;
-              voicesRef.current?.routeAll();
-              gain.setVolume(session.getSnapshot().volume);
-              setGainReady(true);
-            });
-          }
+          unlock();
           setShowSettings((v) => !v);
           setShowViewers(false);
           bump();
@@ -363,6 +357,7 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
         sources={voiceSources}
         volume={state.volume}
         gain={gain}
+        webAudio={webAudio}
         onPlayable={markVoicePlayable}
         onBlocked={markVoiceBlocked}
       />

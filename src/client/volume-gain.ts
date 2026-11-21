@@ -1,26 +1,44 @@
 /**
- * 输出音量控制。
+ * 输出音量控制 + iOS 上的音频总线路由。
  *
- * 桌面浏览器和 Android 直接设 `HTMLMediaElement.volume` 就行；
- * iOS Safari 里这个属性是只读的（赋值被静默忽略），唯一可行的办法是
- * 把元素的声音接进 AudioContext，用 GainNode 控音量。
+ * 桌面浏览器和 Android 直接设 `HTMLMediaElement.volume` 就够了，这里一个节点都不建。
  *
- * 风险控制：
- *   - 只有在「媒体元素音量不可写」的平台才启用这条路径，其它平台完全不碰；
- *   - 必须在用户手势里 create/resume，否则 iOS 会让上下文停在 suspended；
- *   - 一旦上下文起不来就标记失败，退回原来的元素音量（虽然 iOS 上无效），
- *     至少不会出现「接了增益图但没声音」的情况。
+ * iOS Safari 有两个坑，把我们逼到了 Web Audio：
+ *   1. `HTMLMediaElement.volume` 是只读的，赋值被静默忽略 —— 音量条怎么拖都没反应；
+ *   2. 元素里播的是 WebRTC 远端流时，`createMediaElementSource()` 拿不到声音
+ *      （WebKit 里远端流的音频不走元素那条管线），本意是"接进增益图调音量"，
+ *      结果是把声音接没了，而且只有切一次后台再回来才会恢复。
+ * 所以 iOS 上不碰媒体元素：把 `MediaStream` 直接接进 GainNode → destination，
+ * 元素自己 `muted` 只负责画面。这条路既绕开了自动播放限制（上下文在手势里起过
+ * 就能一直播），也让音量真的可调。
+ *
+ * 两个生命周期问题得自己兜住：
+ *   - `AudioContext` 必须在用户手势里创建/恢复，起不来就退回元素播放（系统音量键）；
+ *   - 切后台、来电会让上下文被挂起，回来之后图里的源节点可能再也出不了声 ——
+ *     所以恢复时要顺便把整张图重建一遍，别让用户自己去后台切一圈才听得见。
  */
 
-interface Routed {
+/** 混音分组：语音和画面分开，画面要能单独压低 */
+export type MixGroup = 'voice' | 'media';
+
+interface Mixed {
+  source: MediaStreamAudioSourceNode;
   gain: GainNode;
+  group: MixGroup;
 }
 
 export class VolumeGain {
   private ctx: AudioContext | null = null;
-  private routed = new Map<HTMLMediaElement, Routed>();
+  /** 已经接进图的流 */
+  private mixed = new Map<MediaStream, Mixed>();
+  /** 想放出来的流：上下文还没起来时先记着，起来了再一次性接上 */
+  private wanted = new Map<MediaStream, MixGroup>();
+  /** 单路系数（画面在对方说话时压低），不登记就是 1 */
+  private factors = new Map<MediaStream, number>();
   private volume = 1;
   private failed = false;
+  /** 上下文被挂起过：图里的节点可能已经哑了，恢复时要重建 */
+  private stale = false;
 
   /** true 表示这个平台需要走 Web Audio；false 表示元素音量本来就够用 */
   readonly needsWebAudio: boolean;
@@ -38,21 +56,30 @@ export class VolumeGain {
   /** 必须在用户手势里调用（iOS 要求上下文由手势创建/恢复） */
   async ensure(): Promise<boolean> {
     if (!this.needsWebAudio) return true;
-    if (this.failed) return false;
+    // 上一次手势里没起来不算终局：下次手势再给一次机会
+    if (this.failed) this.failed = false;
     try {
       if (!this.ctx) {
-        const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        const Ctor =
+          window.AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!Ctor) {
           this.failed = true;
           return false;
         }
         this.ctx = new Ctor();
+        this.ctx.onstatechange = () => {
+          // 被系统挂起（切后台/来电）：恢复时得重建整张图
+          if (this.ctx?.state !== 'running') this.stale = true;
+        };
       }
       if (this.ctx.state !== 'running') await this.ctx.resume();
       if (this.ctx.state !== 'running') {
         this.failed = true;
         return false;
       }
+      // 上下文活了：把登记的流一次性接上（刚重建过就重接一遍）
+      this.sync();
       return true;
     } catch {
       this.failed = true;
@@ -61,40 +88,133 @@ export class VolumeGain {
   }
 
   /**
-   * 把一个媒体元素接进增益图（幂等）。
-   * 接进去之后这个元素的声音只从图里出，元素自身的 volume 不再起作用。
+   * 从后台回来 / 被来电打断之后调用：恢复上下文并把图重建一遍。
+   * 不调用的话 iOS 上经常是"图片在动、声音没了"。
    */
-  route(el: HTMLMediaElement | null): void {
-    if (!el || !this.needsWebAudio || this.failed) return;
-    if (!this.ctx || this.ctx.state !== 'running') return;
-    if (this.routed.has(el)) return;
-    try {
-      const source = this.ctx.createMediaElementSource(el);
-      const gain = this.ctx.createGain();
-      gain.gain.value = this.volume;
-      source.connect(gain).connect(this.ctx.destination);
-      this.routed.set(el, { gain });
-    } catch {
-      // 同一个元素只能接一次；重复接入会抛，忽略即可
+  async resume(): Promise<boolean> {
+    if (!this.needsWebAudio) return true;
+    const ok = await this.ensure();
+    if (ok && this.stale) this.sync();
+    return ok;
+  }
+
+  /** 把一路流接进来（幂等）。上下文没起来时只登记，起来后再接 */
+  attach(stream: MediaStream | null | undefined, group: MixGroup): void {
+    if (!stream || !this.needsWebAudio) return;
+    this.wanted.set(stream, group);
+    this.sync();
+  }
+
+  detach(stream: MediaStream | null | undefined): void {
+    if (!stream) return;
+    this.wanted.delete(stream);
+    this.factors.delete(stream);
+    const item = this.mixed.get(stream);
+    if (item) {
+      this.unmix(item);
+      this.mixed.delete(stream);
     }
   }
 
+  /** 只保留这一组里的这些流，其它的拆掉（换流/关麦时不用自己算差集） */
+  retain(group: MixGroup, streams: Array<MediaStream | null | undefined>): void {
+    if (!this.needsWebAudio) return;
+    const keep = new Set(streams.filter((stream): stream is MediaStream => !!stream));
+    for (const stream of keep) this.wanted.set(stream, group);
+    for (const [stream, item] of [...this.wanted]) {
+      if (item !== group || keep.has(stream)) continue;
+      this.detach(stream);
+    }
+    this.sync();
+  }
+
+  detachAll(): void {
+    for (const stream of [...this.wanted.keys()]) this.detach(stream);
+    for (const item of this.mixed.values()) this.unmix(item);
+    this.mixed.clear();
+    this.factors.clear();
+  }
+
   setVolume(value: number): void {
-    this.volume = Math.min(1, Math.max(0, value));
-    for (const { gain } of this.routed.values()) gain.gain.value = this.volume;
+    this.volume = clamp(value);
+    this.applyAll();
   }
 
   /**
-   * 只改某一个元素的增益。
-   * 视频要随「对方说话了」自动压低，对方语音本身不能跟着变小，所以得分开调。
+   * 单路系数：视频要随「对方说话了」自动压低，对方语音本身不能跟着变小。
+   * 传 null 取消（回到跟随总音量）。
    */
-  setVolumeFor(el: HTMLMediaElement | null, value: number): void {
-    if (!el) return;
-    const item = this.routed.get(el);
-    if (item) item.gain.gain.value = Math.min(1, Math.max(0, value));
+  setStreamFactor(stream: MediaStream | null | undefined, factor: number | null): void {
+    if (!stream) return;
+    if (factor === null) this.factors.delete(stream);
+    else this.factors.set(stream, clamp(factor));
+    const item = this.mixed.get(stream);
+    if (item) item.gain.gain.value = this.gainFor(stream);
   }
 
   get current(): number {
     return this.volume;
   }
+
+  // -------------------------------------------------------------- 内部
+
+  private gainFor(stream: MediaStream): number {
+    return clamp(this.volume * (this.factors.get(stream) ?? 1));
+  }
+
+  /** 让图里的节点和 wanted 对上（幂等，可以随便多调） */
+  private sync(): void {
+    if (!this.needsWebAudio) return;
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+
+    if (this.stale) {
+      // 上下文挂起过：旧节点多半已经不出声了，拆掉重建
+      for (const item of this.mixed.values()) this.unmix(item);
+      this.mixed.clear();
+      this.stale = false;
+    }
+
+    for (const [stream, group] of this.wanted) {
+      if (this.mixed.has(stream)) continue;
+      this.mix(stream, group);
+    }
+    for (const [stream, item] of [...this.mixed]) {
+      if (this.wanted.has(stream)) continue;
+      this.unmix(item);
+      this.mixed.delete(stream);
+    }
+    this.applyAll();
+  }
+
+  private mix(stream: MediaStream, group: MixGroup): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      gain.gain.value = this.gainFor(stream);
+      source.connect(gain).connect(ctx.destination);
+      this.mixed.set(stream, { source, gain, group });
+    } catch {
+      // 流可能已经被关掉了，忽略即可，下次 sync 再说
+    }
+  }
+
+  private unmix(item: Mixed): void {
+    try {
+      item.source.disconnect();
+      item.gain.disconnect();
+    } catch {
+      /* 已经断了就算了 */
+    }
+  }
+
+  private applyAll(): void {
+    for (const [stream, item] of this.mixed) item.gain.gain.value = this.gainFor(stream);
+  }
+}
+
+function clamp(value: number): number {
+  return Math.min(1, Math.max(0, value));
 }
