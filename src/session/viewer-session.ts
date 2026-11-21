@@ -15,6 +15,7 @@ import {
   parseRoomId,
 } from '@/shared/protocol';
 import { toast } from '@/ui/toast';
+import { getAccountSnapshot } from './account-store';
 import { ChatStore } from './chat-store';
 import type { Pill, PillKind } from './host-session';
 
@@ -65,6 +66,8 @@ export interface ViewerSnapshot {
   remoteCameras: Array<{ id: string; label: string }>;
   /** 房主的语音流是否已经到达（驱动 <audio> 重新绑定，胶囊变化并不能代表这件事） */
   remoteVoiceReady: boolean;
+  /** 现在能听到的远端语音（'host' + 其他观众），按「房主优先」排好 */
+  voicePeers: string[];
   hasMedia: boolean;
   overlay: ViewerOverlay | null;
   playback: PlaybackStateFields & { pending: boolean };
@@ -91,6 +94,7 @@ function initial(): ViewerSnapshot {
     cameraEnabled: true,
     remoteCameras: [],
     remoteVoiceReady: false,
+    voicePeers: [],
     hasMedia: false,
     overlay: {
       kind: 'connecting',
@@ -154,7 +158,6 @@ export class ViewerSession {
   onDanmaku: ((text: string) => void) | null = null;
 
   mediaStream: MediaStream | null = null;
-  remoteVoiceStream: MediaStream | null = null;
   /** 自己的观众 id，观众之间直连时用来决定谁让谁（perfect negotiation） */
   private viewerId: string | null = null;
   /** 远端摄像头：'host' 或别的观众的 viewerId —— 只放真的收到画面的 */
@@ -162,7 +165,10 @@ export class ViewerSession {
   /** 观众 ↔ 观众 的摄像头直连（房主那条走 cameraLink） */
   private peerCameraLinks = new Map<string, PeerLink>();
   localCameraStream: MediaStream | null = null;
-  remoteVoiceLevel: AudioLevel | null = null;
+  /** 远端语音：'host' 或别的观众的 viewerId */
+  private voices = new Map<string, MediaStream>();
+  /** 观众 ↔ 观众 的语音直连 */
+  private peerVoiceLinks = new Map<string, PeerLink>();
 
   constructor(readonly roomId: string | null) {
     this.patch({ roomId });
@@ -219,6 +225,7 @@ export class ViewerSession {
     this.mic.close();
     this.trackCamera('host', null);
     this.closeAllPeerCameras();
+    this.closeAllPeerVoices();
     this.signaling?.close();
   }
 
@@ -371,6 +378,7 @@ export class ViewerSession {
         } else if (code === 4006) {
           this.teardownLinks();
           this.closeAllPeerCameras();
+          this.closeAllPeerVoices();
           this.showOverlay({
             kind: 'kicked',
             title: '你已被移出房间',
@@ -390,6 +398,7 @@ export class ViewerSession {
         } else if (code === 4007) {
           this.teardownLinks();
           this.closeAllPeerCameras();
+          this.closeAllPeerVoices();
           this.showOverlay({
             kind: 'full',
             title: '房间人数已满',
@@ -427,10 +436,9 @@ export class ViewerSession {
         } else if (channel === 'camera') {
           this.trackCamera('host', stream);
         } else {
-          this.remoteVoiceStream = stream;
-          this.remoteVoiceLevel?.dispose();
-          this.remoteVoiceLevel = new AudioLevel(stream);
-          this.patch({ remoteVoiceReady: true, voiceBlocked: false });
+          this.voices.set('host', stream);
+          this.syncVoices();
+          this.patch({ voiceBlocked: false });
         }
       },
       onState: (state) => {
@@ -463,6 +471,50 @@ export class ViewerSession {
    * 两个人的 id 大小关系决定谁是 polite —— 两边算出来的结果必须相反，
    * 否则同时开摄像头时会撞 offer。
    */
+  private syncVoices(): void {
+    const ids = [...this.voices.keys()].sort((a, b) =>
+      a === 'host' ? -1 : b === 'host' ? 1 : a.localeCompare(b),
+    );
+    const current = this.snapshot.voicePeers;
+    const same = current.length === ids.length && current.every((id, i) => id === ids[i]);
+    if (same) return;
+    this.patch({ voicePeers: ids, remoteVoiceReady: this.voices.has('host') });
+  }
+
+  voiceStreamOf(id: string): MediaStream | null {
+    return this.voices.get(id) ?? null;
+  }
+
+  /** 观众之间的语音直连：规则和摄像头那条一样，只是通道换成 voice */
+  private ensurePeerVoice(peerId: string): PeerLink {
+    const existing = this.peerVoiceLinks.get(peerId);
+    if (existing) return existing;
+
+    const link = new PeerLink({
+      channel: 'voice',
+      iceServers: this.iceServers,
+      polite: (this.viewerId ?? '') > peerId,
+      send: (msg) => this.signaling?.send({ ...msg, to: peerId }),
+      onTrack: (stream) => {
+        this.voices.set(peerId, stream);
+        this.syncVoices();
+        this.patch({ voiceBlocked: false });
+      },
+    });
+    this.peerVoiceLinks.set(peerId, link);
+    return link;
+  }
+
+  private closePeerVoice(peerId: string): void {
+    this.peerVoiceLinks.get(peerId)?.close();
+    this.peerVoiceLinks.delete(peerId);
+    if (this.voices.delete(peerId)) this.syncVoices();
+  }
+
+  private closeAllPeerVoices(): void {
+    for (const peerId of [...this.peerVoiceLinks.keys()]) this.closePeerVoice(peerId);
+  }
+
   private ensurePeerCamera(peerId: string): PeerLink {
     const existing = this.peerCameraLinks.get(peerId);
     if (existing) return existing;
@@ -591,7 +643,12 @@ export class ViewerSession {
       if (cameraTrack) this.ensureLink('camera').sendTrack(cameraTrack, new MediaStream([cameraTrack]));
     }
 
-    // 观众之间：我的摄像头也要发给其他观众（房主不在线时同样有效）
+    // 观众之间：麦克风和摄像头都要发给其他观众（房主不在线时同样有效）
+    if (micTrack) {
+      for (const peerId of this.peerVoiceLinks.keys()) {
+        this.ensurePeerVoice(peerId).sendTrack(micTrack, new MediaStream([micTrack]));
+      }
+    }
     if (cameraTrack) {
       for (const peerId of this.peerCameraLinks.keys()) {
         this.ensurePeerCamera(peerId).sendTrack(cameraTrack, new MediaStream([cameraTrack]));
@@ -611,8 +668,8 @@ export class ViewerSession {
     if (channel === 'voice') {
       this.voiceLink?.close();
       this.voiceLink = null;
-      this.remoteVoiceStream = null;
-      this.patch({ remoteVoiceReady: false });
+      this.voices.delete('host');
+      this.syncVoices();
     } else if (channel === 'camera') {
       this.cameraLink?.close();
       this.cameraLink = null;
@@ -805,12 +862,17 @@ export class ViewerSession {
 
   // ---------------------------------------------------------------- 聊天
 
+  /** 自己名字：登录了用账号名，没登录按角色给默认值（服务端也会盖一遍） */
+  private selfName(): string {
+    return getAccountSnapshot()?.user?.username ?? '游客';
+  }
+
   sendChat(text: string, asDanmaku: boolean): boolean {
     if (!(this.signaling?.isOpen && this.snapshot.hostOnline)) {
       toast('对方不在线，消息没发出去，输入已保留');
       return false;
     }
-    const message = this.chat?.add(text);
+    const message = this.chat?.add(text, this.selfName());
     if (!message) return false;
     this.send({ type: 'chat', text: message.text, at: message.at, danmaku: asDanmaku });
     return true;
@@ -853,7 +915,9 @@ export class ViewerSession {
           this.viewerId = msg.viewerId;
           // 先进房间的人：把已经在房间里的观众一次性建好直连
           for (const peer of msg.peers ?? []) {
-            if (peer.viewerId !== msg.viewerId) this.ensurePeerCamera(peer.viewerId);
+            if (peer.viewerId === msg.viewerId) continue;
+            this.ensurePeerCamera(peer.viewerId);
+            this.ensurePeerVoice(peer.viewerId);
           }
           // 我可能先开着摄像头，新认识的人也要收到
           this.resyncOutbound();
@@ -920,13 +984,16 @@ export class ViewerSession {
         if (msg.viewerId !== this.viewerId) {
           // 对方可能是断线重连（同一个 id、新连接），旧链路已经废了，重建
           this.closePeerCamera(msg.viewerId);
+          this.closePeerVoice(msg.viewerId);
           this.ensurePeerCamera(msg.viewerId);
+          this.ensurePeerVoice(msg.viewerId);
           this.resyncOutbound();
         }
         break;
 
       case 'viewer-offline':
         this.closePeerCamera(msg.viewerId);
+        this.closePeerVoice(msg.viewerId);
         break;
 
       case 'host-offline':
@@ -958,9 +1025,13 @@ export class ViewerSession {
         break;
 
       case 'offer': {
-        // 带 from 的是别的观众发来的（观众之间摄像头直连），其余是房主
-        if (msg.from) void this.ensurePeerCamera(msg.from).handleMessage(msg);
-        else void this.ensureLink(msg.channel).handleMessage(msg);
+        // 带 from 的是别的观众发来的（观众之间直连），其余是房主
+        if (msg.from) {
+          const link = msg.channel === 'voice' ? this.ensurePeerVoice(msg.from) : this.ensurePeerCamera(msg.from);
+          void link.handleMessage(msg);
+        } else {
+          void this.ensureLink(msg.channel).handleMessage(msg);
+        }
         break;
       }
 
@@ -968,7 +1039,8 @@ export class ViewerSession {
       case 'ice':
       case 'renegotiate': {
         if (msg.from) {
-          void this.peerCameraLinks.get(msg.from)?.handleMessage(msg);
+          const link = msg.channel === 'voice' ? this.peerVoiceLinks.get(msg.from) : this.peerCameraLinks.get(msg.from);
+          void link?.handleMessage(msg);
           break;
         }
         const link =
@@ -990,7 +1062,7 @@ export class ViewerSession {
         break;
 
       case 'chat': {
-        const message = this.chat?.receive(msg.text, msg.at);
+        const message = this.chat?.receive(msg.text, msg.at, msg.name);
         if (message && !this.chatOpen) this.patch({ chatUnread: this.snapshot.chatUnread + 1 });
         if (message && msg.danmaku) this.onDanmaku?.(message.text);
         break;

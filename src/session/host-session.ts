@@ -14,6 +14,7 @@ import type { VideoQuality } from '@/client/video-quality';
 import type { AnyMessage, Channel, IceServerConfig, PlaybackAction, SignalMessage, ViewerInfo } from '@/shared/protocol';
 import { MAX_VIEWERS_PER_ROOM, PLAYBACK_UNAVAILABLE_MESSAGE, isPlaybackCommand } from '@/shared/protocol';
 import { toast } from '@/ui/toast';
+import { getAccountSnapshot } from './account-store';
 import { ChatStore } from './chat-store';
 
 export type PillKind = '' | 'ok' | 'warn' | 'bad';
@@ -52,6 +53,8 @@ export interface HostSnapshot {
   remoteCameras: Array<{ id: string; label: string }>;
   /** 对方语音流是否已挂上（驱动 <audio> 重新绑定） */
   remoteVoiceReady: boolean;
+  /** 现在能听到的观众语音（viewerId 列表） */
+  voicePeers: string[];
   capturing: boolean;
   captureBlocked: { title: string; body: string } | null;
   warning: { title: string; body: string } | null;
@@ -98,6 +101,7 @@ function initialSnapshot(): HostSnapshot {
     cameraEnabled: true,
     remoteCameras: [],
     remoteVoiceReady: false,
+    voicePeers: [],
     capturing: false,
     captureBlocked: null,
     warning: null,
@@ -149,7 +153,7 @@ export class HostSession {
   private lastViewerSourceAt = 0;
   private lastPlaybackBroadcastKey = '';
   private qualityUpdate: Promise<void> = Promise.resolve();
-  private remoteVoiceViewerId: string | null = null;
+
 
 
   chat: ChatStore | null = null;
@@ -162,7 +166,8 @@ export class HostSession {
   cameraStream: MediaStream | null = null;
   /** 观众摄像头：viewerId → 流（只放真的收到画面的） */
   private cameras = new Map<string, RemoteCamera>();
-  remoteVoiceStream: MediaStream | null = null;
+  /** 观众语音：viewerId → 流（可能同时有好几个人在说） */
+  private voices = new Map<string, MediaStream>();
 
   // ---------------------------------------------------------------- 订阅
 
@@ -217,6 +222,8 @@ export class HostSession {
     this.stream?.getTracks().forEach((track) => track.stop());
     this.mic.close();
     this.closeAllCameras();
+    this.voices.clear();
+    this.syncVoices();
     this.signaling?.close();
     this.sourceControl?.dispose();
   }
@@ -289,8 +296,13 @@ export class HostSession {
 
   // ---------------------------------------------------------------- 聊天
 
+  /** 自己名字：登录了用账号名，没登录按角色给默认值（服务端也会盖一遍） */
+  private selfName(): string {
+    return getAccountSnapshot()?.user?.username ?? '房主';
+  }
+
   sendChat(text: string, asDanmaku: boolean): boolean {
-    const message = this.chat?.add(text);
+    const message = this.chat?.add(text, this.selfName());
     if (!message) return false;
     this.sendSignal({ type: 'chat', text: message.text, at: message.at, danmaku: asDanmaku });
     return true;
@@ -744,9 +756,8 @@ export class HostSession {
         if (channel === 'camera') {
           this.trackCamera(viewerId, stream);
         } else if (channel === 'voice') {
-          this.remoteVoiceViewerId = viewerId;
-          this.remoteVoiceStream = stream;
-          this.patch({ remoteVoiceReady: true });
+          this.voices.set(viewerId, stream);
+          this.syncVoices();
         }
       },
     });
@@ -840,6 +851,18 @@ export class HostSession {
     if (!same) this.patch({ remoteCameras: list });
   }
 
+  private syncVoices(): void {
+    const ids = [...this.voices.keys()].sort();
+    const current = this.snapshot.voicePeers;
+    const same = current.length === ids.length && current.every((id, i) => id === ids[i]);
+    if (same) return;
+    this.patch({ voicePeers: ids, remoteVoiceReady: ids.length > 0 });
+  }
+
+  voiceStreamOf(viewerId: string): MediaStream | null {
+    return this.voices.get(viewerId) ?? null;
+  }
+
   private closeAllCameras(): void {
     for (const viewerId of [...this.cameras.keys()]) this.trackCamera(viewerId, null);
   }
@@ -899,11 +922,7 @@ export class HostSession {
     } else if (channel === 'voice') {
       links.voice?.close();
       links.voice = null;
-      if (this.remoteVoiceViewerId === viewerId) {
-        this.remoteVoiceViewerId = null;
-        this.remoteVoiceStream = null;
-        this.patch({ remoteVoiceReady: false });
-      }
+      if (this.voices.delete(viewerId)) this.syncVoices();
     } else {
       links.camera?.close();
       links.camera = null;
@@ -1041,7 +1060,7 @@ export class HostSession {
       }
 
       case 'chat': {
-        const message = this.chat?.receive(msg.text, msg.at);
+        const message = this.chat?.receive(msg.text, msg.at, msg.name);
         if (message && !this.chatOpen) this.patch({ chatUnread: this.snapshot.chatUnread + 1 });
         if (message && msg.danmaku) this.onDanmaku?.(message.text);
         break;

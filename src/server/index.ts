@@ -894,6 +894,12 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
     ws.isAlive = true;
   });
 
+  // 聊天里要显示「谁说的」：登录过就用账号名，没登录就按角色给个默认名字。
+  // 名字在服务端盖，客户端自己发的 name 会被覆盖，不能冒充别人。
+  const account = accounts.enabled ? await accounts.user(req) : null;
+  const hostName = account?.username ?? '房主';
+  const viewerName = account?.username ?? (join ? `游客 ${join.session.viewerId.slice(0, 4)}` : '游客');
+
   if (role === 'host') {
     // 房主重连时踢掉旧连接，避免幽灵会话
     const previous = room.host;
@@ -979,6 +985,7 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
       if (type === 'playback-state' && !isPlaybackState(msg)) return;
       // 房主的信令默认广播给所有观众；带了 to 就只发给指定观众
       // （多观众时 SDP 必须点对点，否则 A 的 answer 会把 B 搞崩）
+      const outbound = type === 'chat' ? { ...msg, name: hostName } : msg;
       const to = (msg as { to?: unknown }).to;
       if (typeof to === 'string' && to.length > 0) {
         const target = room.viewers.get(to);
@@ -986,10 +993,10 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
           sendTo(ws, { type: 'error', reason: 'viewer-not-found' });
           return;
         }
-        sendTo(target.socket, msg);
+        sendTo(target.socket, outbound);
         return;
       }
-      broadcastToViewers(room, msg);
+      broadcastToViewers(room, outbound);
       return;
     }
 
@@ -1021,7 +1028,8 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
       sendTo(target.socket, { ...msg, from });
       return;
     }
-    sendTo(room.host, { ...msg, from });
+    // 聊天带上名字；其他信令不带，免得多余字段在转发链路上露出去
+    sendTo(room.host, { ...msg, from, ...(type === 'chat' ? { name: viewerName } : {}) });
   });
 
   ws.on('close', () => {

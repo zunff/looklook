@@ -2,8 +2,19 @@ import * as React from 'react';
 
 export interface ChatMessage {
   text: string;
+  /** 谁说的：服务端按账号盖的名字，没登录就是「游客 xxxx」/「房主」 */
+  name: string;
   mine: boolean;
   at: number;
+}
+
+const MAX_NAME = 24;
+const GUEST_NAME = '游客';
+
+/** 名字来自网络，一律当不可信输入处理 */
+function cleanName(value: unknown): string {
+  const name = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  return name ? name.slice(0, MAX_NAME) : GUEST_NAME;
 }
 
 const MAX_LENGTH = 300;
@@ -34,18 +45,18 @@ export class ChatStore {
   getSnapshot = (): ChatMessage[] => this.messages;
 
   /** 对端可能是被改过的客户端，字段一律不信任 */
-  receive(text: unknown, at: unknown): ChatMessage | null {
+  receive(text: unknown, at: unknown, name?: unknown): ChatMessage | null {
     const safeText = String(text ?? '').slice(0, MAX_LENGTH);
     if (!safeText) return null;
     const safeAt = typeof at === 'number' && Number.isFinite(at) ? at : Date.now();
-    const message = this.push({ text: safeText, mine: false, at: safeAt });
+    const message = this.push({ text: safeText, name: cleanName(name), mine: false, at: safeAt });
     return message;
   }
 
-  add(text: string): ChatMessage | null {
+  add(text: string, name: string): ChatMessage | null {
     const safeText = text.trim().slice(0, MAX_LENGTH);
     if (!safeText) return null;
-    return this.push({ text: safeText, mine: true, at: Date.now() });
+    return this.push({ text: safeText, name: cleanName(name), mine: true, at: Date.now() });
   }
 
   private push(message: ChatMessage): ChatMessage {
@@ -64,10 +75,10 @@ export class ChatStore {
       if (!raw) return;
       const parsed: unknown = JSON.parse(raw);
       if (!Array.isArray(parsed)) return;
-      this.messages = parsed.filter(
-        (m): m is ChatMessage =>
-          typeof m === 'object' && m !== null && typeof (m as ChatMessage).text === 'string',
-      );
+      // 老记录没有 name 字段，补成游客，别让历史记录显示成空白
+      this.messages = parsed
+        .filter((m): m is ChatMessage => typeof m === 'object' && m !== null && typeof (m as ChatMessage).text === 'string')
+        .map((m) => ({ ...m, name: cleanName((m as { name?: unknown }).name) }));
     } catch {
       /* 存的东西坏了就当没有 */
     }

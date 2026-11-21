@@ -18,6 +18,8 @@ import * as React from 'react';
 import { CameraPip } from '@/components/camera-pip';
 import type { CameraSource } from '@/components/camera-pip';
 import { ChatPanel } from '@/components/chat/chat-panel';
+import { RemoteVoices } from '@/components/remote-voices';
+import type { RemoteVoicesHandle, VoiceSource } from '@/components/remote-voices';
 import { DanmakuLayer } from '@/components/danmaku-layer';
 import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
@@ -51,7 +53,6 @@ export function WatchApp() {
   const state = React.useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
 
   const videoRef = React.useRef<HTMLVideoElement>(null);
-  const audioRef = React.useRef<HTMLAudioElement>(null);
   const danmakuRef = React.useRef<DanmakuHandle>(null);
 
   const [danmakuOn, setDanmakuOn] = React.useState(true);
@@ -72,6 +73,16 @@ export function WatchApp() {
   const [duck] = React.useState(() => new SpeechDuck(setPeerSpeaking));
   const duckFactor = React.useRef(1);
   const { idle, bump, hideNow, setPinned } = useIdleTimer(3200);
+  const voicesRef = React.useRef<RemoteVoicesHandle>(null);
+  const markVoicePlayable = React.useCallback(() => session.markVoicePlayable(), [session]);
+  const markVoiceBlocked = React.useCallback(() => session.markVoiceBlocked(), [session]);
+  const voiceSources = React.useMemo<VoiceSource[]>(
+    () =>
+      state.voicePeers
+        .map((id) => ({ id, stream: session.voiceStreamOf(id) }))
+        .filter((source): source is VoiceSource => !!source.stream),
+    [session, state.voicePeers],
+  );
 
   React.useEffect(() => {
     void session.init();
@@ -122,11 +133,6 @@ export function WatchApp() {
       video.volume = ducked;
       gain.setVolumeFor(video, ducked);
     }
-    const audio = audioRef.current;
-    if (audio) {
-      audio.volume = base;
-      gain.setVolumeFor(audio, base);
-    }
   }, [gain, session]);
 
   React.useEffect(() => {
@@ -150,15 +156,11 @@ export function WatchApp() {
     return () => cancelAnimationFrame(raf);
   }, [applyOutputVolume, duckOn, peerSpeaking]);
 
-  // 对方语音流到了才谈得上检测
+  // 有语音流才谈得上「谁在说话」
   React.useEffect(() => {
-    if (!duckOn || !state.remoteVoiceReady) {
-      duck.attach(null);
-      return;
-    }
-    duck.attach(session.remoteVoiceStream);
-    return () => duck.attach(null);
-  }, [duck, duckOn, session, state.remoteVoiceReady]);
+    duck.attach(duckOn ? voiceSources.map((source) => source.stream) : []);
+    return () => duck.attach([]);
+  }, [duck, duckOn, voiceSources]);
 
   React.useEffect(() => {
     try {
@@ -167,22 +169,6 @@ export function WatchApp() {
       /* 存不下不影响功能 */
     }
   }, [duckOn]);
-
-  React.useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    if (!state.remoteVoiceReady) {
-      audio.srcObject = null;
-      return;
-    }
-    audio.srcObject = session.remoteVoiceStream;
-    audio.volume = session.getSnapshot().volume;
-    void audio
-      .play()
-      .then(() => session.markVoicePlayable())
-      // 移动端常常拦下自动播放：标记出来，顶部给一个「点我恢复语音」
-      .catch(() => session.markVoiceBlocked());
-  }, [session, state.remoteVoiceReady]);
 
 
   // ---- 全屏 / 横屏 ----
@@ -276,7 +262,7 @@ export function WatchApp() {
       void gain.ensure().then((ok) => {
         if (!ok) return;
         gain.route(videoRef.current);
-        gain.route(audioRef.current);
+        voicesRef.current?.routeAll();
         applyOutputVolume();
         setGainReady(true);
       });
@@ -388,7 +374,14 @@ export function WatchApp() {
       <div className="pointer-events-none absolute inset-x-0 top-[64px] bottom-[92px] z-[4]">
         <DanmakuLayer ref={danmakuRef} enabled={danmakuOn} />
       </div>
-      <audio ref={audioRef} autoPlay className="pointer-events-none absolute size-px opacity-0" />
+      <RemoteVoices
+        ref={voicesRef}
+        sources={voiceSources}
+        volume={state.volume}
+        gain={gain}
+        onPlayable={markVoicePlayable}
+        onBlocked={markVoiceBlocked}
+      />
 
       <CameraPip
         className="bottom-[calc(90px+var(--safe-bottom))] left-3 z-[5] w-[22%] min-w-[92px] max-w-[200px]"
@@ -425,10 +418,7 @@ export function WatchApp() {
             className="pointer-events-auto"
             title="浏览器拦住了自动播放，点一下恢复对方语音"
             onClick={() => {
-              void audioRef.current
-                ?.play()
-                .then(() => session.markVoicePlayable())
-                .catch(() => {});
+              voicesRef.current?.playAll();
               session.markVoicePlayable();
             }}
           >

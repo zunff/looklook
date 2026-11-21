@@ -39,14 +39,19 @@ function MessageList({ store, emptyText }: { store: ChatStore; emptyText: string
             key={`${message.at}-${index}`}
             className={cn('flex max-w-full items-end gap-1.5', message.mine && 'flex-row-reverse')}
           >
-            <div
-              className={cn(
-                'max-w-[80%] whitespace-pre-wrap break-words rounded-md px-2.5 py-[7px] text-sm leading-relaxed',
-                message.mine ? 'bg-accent text-accent-ink' : 'bg-surface-3 text-ink',
-                isEmojiOnly(message.text) && 'bg-transparent px-2 py-1 text-[27px] leading-tight',
+            <div className={cn('flex max-w-[80%] flex-col gap-0.5', message.mine && 'items-end')}>
+              {message.mine ? null : (
+                <span className="max-w-full truncate px-1 text-[10.5px] text-muted-2">{message.name}</span>
               )}
-            >
-              {message.text}
+              <div
+                className={cn(
+                  'whitespace-pre-wrap break-words rounded-md px-2.5 py-[7px] text-sm leading-relaxed',
+                  message.mine ? 'bg-accent text-accent-ink' : 'bg-surface-3 text-ink',
+                  isEmojiOnly(message.text) && 'bg-transparent px-2 py-1 text-[27px] leading-tight',
+                )}
+              >
+                {message.text}
+              </div>
             </div>
             <span className="shrink-0 pb-1 font-mono text-[10.5px] text-muted-2">
               {formatTime(message.at)}

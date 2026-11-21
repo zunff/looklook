@@ -16,6 +16,8 @@ import {
 import * as React from 'react';
 import { ChatPanel } from '@/components/chat/chat-panel';
 import { CameraPip } from '@/components/camera-pip';
+import { RemoteVoices } from '@/components/remote-voices';
+import type { RemoteVoicesHandle, VoiceSource } from '@/components/remote-voices';
 import type { CameraSource } from '@/components/camera-pip';
 import { DanmakuLayer } from '@/components/danmaku-layer';
 import type { DanmakuHandle } from '@/components/danmaku-layer';
@@ -43,7 +45,6 @@ interface StageProps {
 export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) {
   const stageRef = React.useRef<HTMLElement>(null);
   const localVideoRef = React.useRef<HTMLVideoElement>(null);
-  const remoteAudioRef = React.useRef<HTMLAudioElement>(null);
   const danmakuRef = React.useRef<DanmakuHandle>(null);
 
   const [immersive, setImmersive] = React.useState(false);
@@ -54,6 +55,17 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
   const [sendAsDanmaku, setSendAsDanmaku] = React.useState(true);
 
   const { idle, bump, setPinned } = useIdleTimer();
+  // 房主端本来就是靠点按钮进来的，播放几乎不会被拦；这里只留空实现占位
+  const markVoicePlayable = React.useCallback(() => {}, []);
+  const markVoiceBlocked = React.useCallback(() => {}, []);
+  const voicesRef = React.useRef<RemoteVoicesHandle>(null);
+  const voiceSources = React.useMemo<VoiceSource[]>(
+    () =>
+      state.voicePeers
+        .map((id) => ({ id, stream: session.voiceStreamOf(id) }))
+        .filter((source): source is VoiceSource => !!source.stream),
+    [session, state.voicePeers],
+  );
 
   // iOS 上 <audio>.volume 写不动，只能走 Web Audio；桌面端照旧
   const volumeControllable = React.useMemo(() => canControlElementVolume(), []);
@@ -108,22 +120,8 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
     if (video) video.srcObject = state.capturing ? session.captureStream : null;
   }, [session, state.capturing]);
 
+  // 音量单独一处，免得拖动滑块把正在播的语音重绑一遍（语音元素在 RemoteVoices 里）
   React.useEffect(() => {
-    const audio = remoteAudioRef.current;
-    if (!audio) return;
-    if (!state.remoteVoiceReady) {
-      audio.srcObject = null;
-      return;
-    }
-    audio.srcObject = session.remoteVoiceStream;
-    audio.volume = session.getSnapshot().volume;
-    void audio.play().catch(() => {});
-  }, [session, state.remoteVoiceReady]);
-
-  // 音量单独一处，免得拖动滑块把正在播的语音重绑一遍
-  React.useEffect(() => {
-    const audio = remoteAudioRef.current;
-    if (audio) audio.volume = state.volume;
     gain.setVolume(state.volume);
   }, [gain, state.volume]);
 
@@ -332,7 +330,7 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
           if (!volumeControllable) {
             void gain.ensure().then((ok: boolean) => {
               if (!ok) return;
-              gain.route(remoteAudioRef.current);
+              voicesRef.current?.routeAll();
               gain.setVolume(session.getSnapshot().volume);
               setGainReady(true);
             });
@@ -360,7 +358,14 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
         />
       ) : null}
 
-      <audio ref={remoteAudioRef} autoPlay className="pointer-events-none absolute size-px opacity-0" />
+      <RemoteVoices
+        ref={voicesRef}
+        sources={voiceSources}
+        volume={state.volume}
+        gain={gain}
+        onPlayable={markVoicePlayable}
+        onBlocked={markVoiceBlocked}
+      />
     </section>
   );
 }

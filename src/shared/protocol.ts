@@ -204,7 +204,8 @@ type SignalBody =
   | { type: 'bye'; channel?: Channel }
   | { type: 'voice-state'; on: boolean }
   | { type: 'camera-state'; on: boolean }
-  | { type: 'chat'; text: string; at: number; danmaku?: boolean }
+  /** name 由服务端按登录账号盖上，客户端自己填的会被覆盖 */
+  | { type: 'chat'; text: string; at: number; danmaku?: boolean; name?: string }
   | { type: 'quality-request'; quality: 'auto' | '720p' | '1080p' }
   | { type: 'quality-state'; quality: 'auto' | '720p' | '1080p'; sourceWidth: number; sourceHeight: number; sentWidth?: number; sentHeight?: number; limitation?: string }
   /** 观众 / 房主界面发出的请求；只有房主端会真的执行 */
