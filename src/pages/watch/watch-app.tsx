@@ -643,6 +643,12 @@ export function WatchApp() {
           <p className="m-0 font-mono text-[12.5px] text-ink/85">{state.statsText}</p>
           <p className="m-0 mt-2 whitespace-pre-line text-[13px] text-ink/85">{state.qualityInfo}</p>
           <p className="m-0 mt-2 font-mono text-[12.5px] text-muted">{state.sourceStatus}</p>
+          {/* 三行诊断：流收到没有 / 轨道活没活 / 音频图跑没跑，一眼看出卡在哪一段 */}
+          <div className="mt-2 space-y-0.5 font-mono text-[11.5px] leading-relaxed text-muted-2">
+            <p className="m-0">{session.mediaReport()}</p>
+            <p className="m-0">{session.voiceReport()}</p>
+            <p className="m-0">{gain.describe()}</p>
+          </div>
           <p className="m-0 mt-2 text-[12px] text-muted-2">
             分辨率与码率由房主控制。目标不等于实际分辨率，不会把低清画面标成高清。
           </p>

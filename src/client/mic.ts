@@ -242,6 +242,18 @@ export class Mic {
     return this.level?.sample() ?? 0;
   }
 
+  /**
+   * 一行诊断：对面到底收到的是哪条轨道。
+   * 「麦克风有跳动但对面没声音」这种问题，光看本地电平是查不出来的 ——
+   * 电平表读的是原始轨道，发出去的却可能是处理链那条。
+   */
+  describe(): string {
+    if (!this.isOpen) return '麦克风：未开';
+    const chain = this.chainRunning ? '处理后' : '原始';
+    const ctx = this.ctx ? this.ctx.state : '没建上下文';
+    return `麦克风：${this.muted ? '已静音' : '开麦'} · 发${chain}轨道 · 处理链 ${ctx}`;
+  }
+
   close(): void {
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;

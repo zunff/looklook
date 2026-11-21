@@ -499,6 +499,32 @@ export class ViewerSession {
     return this.voices.get(id) ?? null;
   }
 
+  /**
+   * 一行诊断：「对面在说话但这边没声音」到底是没收到、还是收到了播不出来。
+   * 收没收到看这里，播没播看 `VolumeGain.describe()`。
+   */
+  voiceReport(): string {
+    const link = this.voiceLink ? this.voiceLink.pc.connectionState : '未建';
+    const received =
+      this.voices.size === 0
+        ? '一路都没收到'
+        : [...this.voices]
+            .map(([id, stream]) => {
+              const track = stream.getAudioTracks()[0];
+              if (!track) return `${id}:无音轨`;
+              return `${id}:${track.readyState}${track.muted ? '/静音中' : ''}`;
+            })
+            .join(' ');
+    return `语音链路：${link} · 远端语音 ${received}`;
+  }
+
+  /** 画面流里到底有没有音频轨（共享标签页时勾没勾「同时分享音频」） */
+  mediaReport(): string {
+    const stream = this.mediaStream;
+    if (!stream) return '画面：未收到';
+    return `画面：视频 ${stream.getVideoTracks().length} 路 · 音频 ${stream.getAudioTracks().length} 路`;
+  }
+
   /** 观众之间的语音直连：规则和摄像头那条一样，只是通道换成 voice */
   private ensurePeerVoice(peerId: string): PeerLink {
     const existing = this.peerVoiceLinks.get(peerId);

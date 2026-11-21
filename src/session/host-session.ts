@@ -195,6 +195,10 @@ export class HostSession {
   async init(): Promise<void> {
     await this.loadIceServers();
     this.setupSourceControl();
+    // 处理链被系统挂起/恢复时换回原始轨道，别让对方那边没声音。
+    // （观众端一直有这段，房主端以前漏了 —— 房主开麦后切一下后台，
+    //   发出去的还是那条已经哑掉的处理后轨道，观众就再也听不见了。）
+    this.mic.onOutboundChange = () => this.resyncOutbound();
 
     if (this.capability.blockTitle) {
       this.patch({
@@ -881,6 +885,28 @@ export class HostSession {
 
   voiceStreamOf(viewerId: string): MediaStream | null {
     return this.voices.get(viewerId) ?? null;
+  }
+
+  /** 一行诊断：我发出去的到底是哪条轨道（原始还是处理链那条） */
+  micReport(): string {
+    return this.mic.describe();
+  }
+
+  /** 一行诊断：语音链路通没通、观众的声音收到没有 */
+  voiceReport(): string {
+    const links = [...this.viewerLinks.values()];
+    const states = links.map((item) => item.voice?.pc.connectionState ?? '未建').join(' / ');
+    const heard =
+      this.voices.size === 0
+        ? '没收到'
+        : [...this.voices]
+            .map(([id, stream]) => {
+              const track = stream.getAudioTracks()[0];
+              if (!track) return `${id}:无音轨`;
+              return `${id}:${track.readyState}${track.muted ? '/静音中' : ''}`;
+            })
+            .join(' ');
+    return `语音链路：${states || '无观众'} · 观众语音 ${heard}`;
   }
 
   private closeAllCameras(): void {

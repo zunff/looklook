@@ -156,6 +156,13 @@ export class VolumeGain {
     return this.volume;
   }
 
+  /** 一行诊断：给「连接详情」看，别让人对着没声音的屏幕猜 */
+  describe(): string {
+    if (!this.needsWebAudio) return '音频：元素音量（桌面 / Android）';
+    const state = this.ctx ? this.ctx.state : '未创建';
+    return `音频图：${state} · 已接 ${this.mixed.size} 路 · 音量 ${Math.round(this.volume * 100)}%`;
+  }
+
   // -------------------------------------------------------------- 内部
 
   private gainFor(stream: MediaStream): number {

@@ -809,6 +809,12 @@ function SettingsPanel({
         <span className="shrink-0 text-[11.5px] tracking-wide text-muted-2">共享音量</span>
         <MicMeter sample={() => session.sampleSharedLevel()} />
       </div>
+
+      {/* 诊断：本地电平表只能说明「采到了」，说明不了「发出去了没有」 */}
+      <div className="mt-2 space-y-0.5 font-mono text-[11.5px] leading-relaxed text-muted-2">
+        <p className="m-0">{session.micReport()}</p>
+        <p className="m-0">{session.voiceReport()}</p>
+      </div>
     </div>
   );
 }
