@@ -77,6 +77,8 @@ export interface HostSnapshot {
   volume: number;
   /** 麦克风发送增益，0–2 */
   micGain: number;
+  /** 人声增强（高通/presence/噪声门/限幅） */
+  micDsp: boolean;
 }
 
 interface ViewerLinks {
@@ -116,6 +118,7 @@ function initialSnapshot(): HostSnapshot {
     chatUnread: 0,
     volume: 1,
     micGain: 1,
+    micDsp: true,
   };
 }
 
@@ -202,7 +205,7 @@ export class HostSession {
 
     const volume = Number(localStorage.getItem(VOLUME_KEY) ?? '1');
     this.patch({ volume: Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1 });
-    this.patch({ micGain: this.mic.gain });
+    this.patch({ micGain: this.mic.gain, micDsp: this.mic.dsp });
 
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) {
@@ -642,6 +645,15 @@ export class HostSession {
   setMicGain(value: number): void {
     this.mic.setGain(value);
     this.patch({ micGain: this.mic.gain });
+  }
+
+  /** 人声增强：高通 + presence + 噪声门 + 限幅 */
+  setMicDsp(enabled: boolean): void {
+    void this.mic.setDsp(enabled).then(() => {
+      // 换了新的处理轨道，必须重新挂到 sender 上，否则对面还听旧的那条
+      this.resyncOutbound();
+      this.patch({ micDsp: this.mic.dsp });
+    });
   }
 
   // ---------------------------------------------------------------- 画质

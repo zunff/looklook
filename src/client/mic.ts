@@ -6,8 +6,10 @@
  */
 
 import { AudioLevel } from './audio-level.js';
+import { MicDsp } from './mic-dsp.js';
 
 const GAIN_KEY = 'looklook.micGain';
+const DSP_KEY = 'looklook.micDsp';
 
 // voiceIsolation 还没进 TS 的 DOM 类型，用断言绕过去；浏览器不认识就忽略
 const MIC_CONSTRAINTS = {
@@ -34,11 +36,23 @@ export class Mic {
   private gainNode: GainNode | null = null;
   private processed: MediaStreamTrack | null = null;
   private gainValue = 1;
+  /** 人声增强（高通 + presence + 噪声门 + 限幅），默认开 */
+  private dspNode: MicDsp | null = null;
+  private dspEnabled = true;
+  /**
+   * 处理链当前是否真的在出声。
+   * iOS 在切到后台、来电、或系统音频打断时会把 AudioContext 挂起，
+   * 这时候处理出来的轨道是静音的 —— 必须退回原始轨道，否则对面就听不见了。
+   */
+  private chainRunning = false;
+  /** 处理链状态变了（挂起/恢复）时通知会话重新挂轨 */
+  onOutboundChange: (() => void) | null = null;
 
   constructor() {
     try {
       const saved = Number(localStorage.getItem(GAIN_KEY));
       if (Number.isFinite(saved) && saved > 0) this.gainValue = Math.min(2, saved);
+      this.dspEnabled = localStorage.getItem(DSP_KEY) !== '0';
     } catch {
       /* 隐私模式读不到就用默认值 */
     }
@@ -54,12 +68,30 @@ export class Mic {
    * 增益调的是「我发出去的声音」，改它不需要重新协商 SDP。
    */
   get outboundTrack(): MediaStreamTrack | null {
-    if (this.processed && this.processed.readyState === 'live') return this.processed;
+    if (this.chainRunning && this.processed && this.processed.readyState === 'live') return this.processed;
     return this.track;
   }
 
   get gain(): number {
     return this.gainValue;
+  }
+
+  /** 人声增强开关（持久化） */
+  get dsp(): boolean {
+    return this.dspEnabled;
+  }
+
+  async setDsp(enabled: boolean): Promise<void> {
+    if (this.dspEnabled === enabled) return;
+    this.dspEnabled = enabled;
+    try {
+      localStorage.setItem(DSP_KEY, enabled ? '1' : '0');
+    } catch {
+      /* 存不下就算了 */
+    }
+    // 链路结构变了：重接一次（没开麦就等下次 open）。
+    // 处理后的轨道会换一条新的，调用方要拿 outboundTrack 重新挂到 sender 上。
+    if (this.stream) await this.applyGain(this.stream);
   }
 
   setGain(value: number): void {
@@ -69,6 +101,10 @@ export class Mic {
       localStorage.setItem(GAIN_KEY, String(next));
     } catch {
       /* 存不下就算了 */
+    }
+    if (this.dspNode) {
+      this.dspNode.setGain(next);
+      return;
     }
     if (this.gainNode) {
       this.gainNode.gain.value = next;
@@ -97,25 +133,48 @@ export class Mic {
         return;
       }
       const source = ctx.createMediaStreamSource(stream);
-      const gain = ctx.createGain();
-      gain.gain.value = this.gainValue;
       const destination = ctx.createMediaStreamDestination();
-      source.connect(gain).connect(destination);
+
+      if (this.dspEnabled) {
+        // 人声增强：高通 → presence → 门 → 增益 → 限幅
+        const dsp = new MicDsp(ctx, source, this.gainValue);
+        dsp.output.connect(destination);
+        this.dspNode = dsp;
+      } else {
+        const gain = ctx.createGain();
+        gain.gain.value = this.gainValue;
+        source.connect(gain).connect(destination);
+        this.gainNode = gain;
+      }
+
       const processed = destination.stream.getAudioTracks()[0];
       if (!processed) {
+        this.dspNode?.close();
+        this.dspNode = null;
         source.disconnect();
         void ctx.close().catch(() => {});
         return;
       }
       this.ctx = ctx;
-      this.gainNode = gain;
       this.processed = processed;
+      this.chainRunning = true;
+      ctx.onstatechange = () => {
+        if (this.ctx !== ctx) return;
+        const running = ctx.state === 'running';
+        if (running === this.chainRunning) return;
+        this.chainRunning = running;
+        // 挂起时 outboundTrack 会自动退回原始轨道，这里只是让上层重新挂一下
+        this.onOutboundChange?.();
+      };
     } catch {
       this.teardownGain();
     }
   }
 
   private teardownGain(): void {
+    this.dspNode?.close();
+    this.dspNode = null;
+    this.chainRunning = false;
     try {
       this.gainNode?.disconnect();
     } catch {

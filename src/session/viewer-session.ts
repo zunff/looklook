@@ -80,6 +80,8 @@ export interface ViewerSnapshot {
   voiceBlocked: boolean;
   /** 麦克风发送增益，0–2 */
   micGain: number;
+  /** 人声增强（高通/presence/噪声门/限幅） */
+  micDsp: boolean;
 }
 
 function initial(): ViewerSnapshot {
@@ -117,6 +119,7 @@ function initial(): ViewerSnapshot {
     stableBuffer: false,
     volume: 1,
     micGain: 1,
+    micDsp: true,
     chatUnread: 0,
     voiceBlocked: false,
   };
@@ -173,6 +176,8 @@ export class ViewerSession {
   constructor(readonly roomId: string | null) {
     this.patch({ roomId });
     if (roomId) this.chat = new ChatStore(roomId);
+    // 处理链被系统挂起/恢复时换回原始轨道，别让对方那边没声音
+    this.mic.onOutboundChange = () => this.resyncOutbound();
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -195,7 +200,7 @@ export class ViewerSession {
     await this.loadIceServers();
     const volume = Number(localStorage.getItem(VOLUME_KEY) ?? '1');
     this.patch({ volume: Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1 });
-    this.patch({ micGain: this.mic.gain });
+    this.patch({ micGain: this.mic.gain, micDsp: this.mic.dsp });
 
     if (!this.roomId) {
       this.showOverlay({
@@ -849,6 +854,15 @@ export class ViewerSession {
   setMicGain(value: number): void {
     this.mic.setGain(value);
     this.patch({ micGain: this.mic.gain });
+  }
+
+  /** 人声增强：高通 + presence + 噪声门 + 限幅 */
+  setMicDsp(enabled: boolean): void {
+    void this.mic.setDsp(enabled).then(() => {
+      // 换了新的处理轨道，必须重新挂到 sender 上，否则对面还听旧的那条
+      this.resyncOutbound();
+      this.patch({ micDsp: this.mic.dsp });
+    });
   }
 
   markVoicePlayable(): void {

@@ -263,6 +263,7 @@ export function WatchApp() {
         if (!ok) return;
         gain.route(videoRef.current);
         voicesRef.current?.routeAll();
+        voicesRef.current?.playAll();
         applyOutputVolume();
         setGainReady(true);
       });
@@ -521,6 +522,14 @@ export function WatchApp() {
               {Math.round(state.micGain * 100)}%
             </span>
           </div>
+          <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-border pt-3 text-[12px] text-muted">
+            <span className="whitespace-nowrap">人声增强</span>
+            <Switch
+              checked={state.micDsp}
+              onCheckedChange={(next) => session.setMicDsp(next)}
+              aria-label="人声增强"
+            />
+          </label>
           <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-border pt-3 text-[12px] text-muted">
             <span className="whitespace-nowrap">对方说话时压低视频</span>
             <Switch checked={duckOn} onCheckedChange={setDuckOn} aria-label="对方说话时压低视频" />

@@ -798,6 +798,18 @@ function SettingsPanel({
         </span>
       </div>
 
+      <label className="mb-3 flex cursor-pointer items-center justify-between gap-3 text-[12.5px] text-muted-2">
+        <span>
+          人声增强
+          <span className="ml-1 text-[11.5px] text-muted-2">（高通 + 清晰度 + 噪声门 + 限幅）</span>
+        </span>
+        <Switch
+          checked={state.micDsp}
+          onCheckedChange={(next) => session.setMicDsp(next)}
+          aria-label="人声增强"
+        />
+      </label>
+
       <div className="flex items-center gap-2.5 rounded-sm border border-border bg-surface-2 px-2.5 py-2">
         <span className="shrink-0 text-[11.5px] tracking-wide text-muted-2">共享音量</span>
         <MicMeter sample={() => session.sampleSharedLevel()} />
