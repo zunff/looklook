@@ -58,6 +58,8 @@ if [ "$SKIP_BUILD" = 0 ]; then
 fi
 
 [ -f "$HERE/dist/server/index.js" ] || die "dist/server/index.js 不存在，先跑一次 pnpm build"
+[ -f "$HERE/dist/public/index.html" ] || die "dist/public/index.html 不存在，前端没构建出来"
+[ -d "$HERE/dist/public/assets" ] || die "dist/public/assets 不存在，确认 vite build 是否成功"
 
 # ---------------------------------------------------------------- 检查
 
@@ -137,13 +139,13 @@ fi
 
 if [ "$DRY_RUN" = 1 ]; then
   log "试运行：会同步到 ${REMOTE}:${REMOTE_DIR}"
-  rsync -avn --delete --exclude node_modules "$HERE/dist/" "$REMOTE:${REMOTE_DIR}/dist/"
+  rsync -avn --delete --exclude node_modules --exclude=/lib/ "$HERE/dist/" "$REMOTE:${REMOTE_DIR}/dist/"
   rsync -avn "$HERE/package.json" "$HERE/pnpm-lock.yaml" "$REMOTE:${REMOTE_DIR}/"
   exit 0
 fi
 
 log "同步构建产物 → ${REMOTE}:${REMOTE_DIR}"
-rsync -az --delete "$HERE/dist/" "$REMOTE:${REMOTE_DIR}/dist/"
+rsync -az --delete --exclude=/lib/ "$HERE/dist/" "$REMOTE:${REMOTE_DIR}/dist/"
 rsync -az "$HERE/package.json" "$HERE/pnpm-lock.yaml" "$REMOTE:${REMOTE_DIR}/"
 # systemd unit 和 nginx 配置顺手也保证是新的
 rsync -az "$HERE/deploy/looklook.service" "$REMOTE:/etc/systemd/system/${SERVICE}.service"
@@ -159,7 +161,9 @@ fi
 # ---------------------------------------------------------------- 依赖
 
 log "安装生产依赖（pnpm）"
-rsh "cd ${REMOTE_DIR} && pnpm install --prod --frozen-lockfile --registry=${NPM_REGISTRY} 2>&1 | tail -3"
+# 远端也要 pipefail：否则 pnpm 失败会被 tail 吞掉，部署"看起来成功"但依赖没装上
+rsh "cd ${REMOTE_DIR} && set -o pipefail && pnpm install --prod --frozen-lockfile --registry=${NPM_REGISTRY} 2>&1 | tail -5" \
+  || die "依赖安装失败（lockfile 与 package.json 不一致？本地跑一次 pnpm install --lockfile-only 再部署）"
 ok "依赖就绪"
 
 # ---------------------------------------------------------------- 重启
