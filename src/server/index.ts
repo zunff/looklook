@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 
-import { isSignalMessage } from '../shared/protocol.js';
+import { isPlaybackCommand, isPlaybackState, isSignalMessage } from '../shared/protocol.js';
 import type { IceServerConfig, Role } from '../shared/protocol.js';
 
 // Wire-compatible with the multi-viewer protocol; no new shared exports required.
@@ -949,6 +949,9 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
         return;
       }
       if (!isSignalMessage(msg)) return;
+      // 源控制是单向的：房主只能广播状态，不能给自己发指令
+      if (type === 'playback-command') return;
+      if (type === 'playback-state' && !isPlaybackState(msg)) return;
       // 房主的信令默认广播给所有观众；带了 to 就只发给指定观众
       // （多观众时 SDP 必须点对点，否则 A 的 answer 会把 B 搞崩）
       const to = (msg as { to?: unknown }).to;
@@ -972,6 +975,11 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
     }
 
     if (!isSignalMessage(msg)) return;
+    // 源控制状态只有房主能广播；观众伪造一条 playback-state 会让房主界面
+    // 显示错误的权威状态，直接在服务端丢掉，不给它转发到房主的机会。
+    if (type === 'playback-state') return;
+    // 动作白名单：isSignalMessage 只看 type，这里必须再验一次
+    if (type === 'playback-command' && !isPlaybackCommand(msg)) return;
     // 观众的只能发给房主，永远不发给别的观众；
     // 顺手盖上 from（覆盖客户端自带的值，防止冒充），房主才知道这条是谁的
     const from = join?.session.viewerId;

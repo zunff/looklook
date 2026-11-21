@@ -925,6 +925,14 @@ body.is-fullscreen .pip-local { display: none !important; }
 #host-stage .viewer-item button { flex-shrink: 0; }
 .host-sidebar { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; min-height: 0; }
 .host-enlarge { position: absolute; top: 12px; right: 12px; z-index: 30; min-height: 44px; background: rgba(14, 17, 22, .94); border-color: #ffffff70; color: #fff; }
+/* 暂停的是源站标签页里的 <video>，所以按钮放在全屏容器里最显眼的位置 */
+.host-playback {
+  position: absolute; top: 12px; left: 12px; z-index: 30; min-height: 44px;
+  max-width: calc(100% - 150px); background: rgba(14, 17, 22, .94);
+  border-color: #ffffff70; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.host-playback[disabled] { opacity: .62; cursor: not-allowed; }
+.host-playback[aria-pressed="true"] { border-color: #ffd479aa; color: #ffd479; }
 .host-compose-close { display: none; margin-left: auto; width: 36px; height: 36px; }
 body.host-expanded { overflow: hidden; }
 #host-stage:fullscreen,
@@ -1261,3 +1269,7 @@ ol, ul { color: var(--muted); padding-left: 20px; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+.host-quality-controls { margin-bottom: 10px; }
+.host-quality-controls label { display: inline-flex; align-items: center; gap: 8px; }
+.host-quality-controls select { background: var(--surface-2); color: var(--text); border: 1px solid var(--border-2); border-radius: 8px; padding: 10px; min-height: 44px; font-size: 15px; }

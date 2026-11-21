@@ -15,6 +15,7 @@
         <span class="pill" id="ws-pill">信令未连接</span>
         <span class="pill" id="peer-pill">对方离线</span>
         <span class="pill" id="voice-pill">语音未开启</span>
+        <span class="pill" id="source-pill">源控制未连接</span>
       </div>
     </header>
 
@@ -76,6 +77,12 @@
       <p class="hint">
         ⚠️ 共享<b>窗口</b>或<b>整个屏幕</b>在 macOS 上拿不到网页声音，必须选标签页。
       </p>
+      <p class="hint">
+        想让房主和观众都能<b>真正暂停源站视频</b>，请安装并配对
+        <a href="/downloads/source-control.zip" download>下载源视频控制扩展</a>（<a href="/downloads/source-control-README.txt" target="_blank" rel="noopener">安装与配对说明</a>）。
+        解压后在 Chrome 的 chrome://extensions 开启开发者模式，加载解压目录；打开扩展选择房主页和源站标签页并授权。
+        没装扩展时按钮会明确显示不可用，不会用暂停本地画面来假装成功。
+      </p>
     </div>
 
     <div class="card danger hidden" id="audio-warning">
@@ -91,6 +98,8 @@
     <section id="host-stage" aria-label="共享画面和互动">
     <div class="preview" id="preview">
       <button type="button" class="btn host-enlarge" id="host-fullscreen" aria-pressed="false" aria-label="放大共享画面并保留互动">⛶ 放大画面</button>
+      <button type="button" class="btn host-playback" id="host-playback" aria-pressed="false" disabled
+        title="需要安装并配对 looklook 源控制扩展">⏸ 暂停源视频</button>
       <div class="placeholder" id="preview-placeholder">还没有开始共享</div>
       <video id="local-video" muted autoplay playsinline></video>
 
@@ -112,6 +121,10 @@
       </div>
     </div>
     <div class="card host-controls">
+      <div class="row host-quality-controls">
+        <label>发送分辨率 <select id="host-quality"><option value="auto">自动</option><option value="720p">720p</option><option value="1080p">1080p</option></select></label>
+        <label>每路码率上限 <select id="host-bitrate"><option value="0">自动</option><option value="4">4 Mbps</option><option value="6">6 Mbps</option><option value="8">8 Mbps</option><option value="12">12 Mbps</option></select></label>
+      </div><p class="hint" id="host-quality-status" role="status">按房间记住，修改立即应用，不需刷新；所有观众沿用房主设置。</p>
       <h2>3 · 语音与摄像头</h2>
       <div class="row">
         <button class="btn" id="mic-btn">🎤 开麦</button>

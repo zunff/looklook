@@ -1,0 +1,82 @@
+:root {
+  color-scheme: dark;
+  --bg: #0d1117;
+  --card: #161b22;
+  --border: #30363d;
+  --text: #e6edf3;
+  --muted: #9aa4b2;
+  --accent: #4c9aff;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --bad: #f85149;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  width: 380px;
+  margin: 0;
+  padding: 14px;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+
+header h1 { margin: 0 0 4px; font-size: 15px; }
+.lead { margin: 0 0 12px; color: var(--muted); }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+
+.status-line { display: flex; align-items: center; gap: 8px; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.bad { background: var(--bad); }
+.muted { color: var(--muted); margin: 6px 0 0; }
+.hint { color: var(--muted); margin: 8px 0; min-height: 18px; }
+
+.field { display: grid; gap: 6px; margin-bottom: 10px; }
+.field > span { color: var(--muted); }
+
+select {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #0d1117;
+  color: var(--text);
+  font: inherit;
+}
+
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+
+button {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #21262d;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+button:hover { background: #30363d; }
+button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+button.primary:hover { background: #388bfd; }
+button.ghost { background: transparent; color: var(--muted); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+
+.message { margin: 10px 0 0; padding: 8px; border-radius: 8px; background: #21262d; }
+.message.bad { background: #3d1518; color: #ffb3ae; }
+.message.ok { background: #12261a; color: #9be9a8; }
+.hidden { display: none; }
+
+footer p { margin: 0; color: var(--muted); font-size: 12px; }

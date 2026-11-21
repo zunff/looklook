@@ -13,6 +13,7 @@
     "start": "node dist/server/index.js",
     "dev": "node scripts/build.mjs && node --watch dist/server/index.js",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "test": "node scripts/build.mjs && node --test 'tests/*.test.*'",
     "clean": "rm -rf dist"
   },
   "dependencies": {
@@ -22,6 +23,7 @@
   "devDependencies": {
     "@types/node": "^22.10.2",
     "@types/ws": "^8.5.13",
+    "lucide-static": "^1.77.0",
     "typescript": "^5.7.2"
   }
 }

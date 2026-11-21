@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "looklook 源视频控制",
+  "version": "1.0.0",
+  "description": "让 looklook 房主端和观众端暂停 / 继续房主浏览器里正在播放的源视频。只控制 <video>，不读取媒体内容。",
+  "minimum_chrome_version": "116",
+  "action": {
+    "default_title": "looklook 源视频控制",
+    "default_popup": "popup.html"
+  },
+  "permissions": [
+    "scripting",
+    "storage",
+    "tabs"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

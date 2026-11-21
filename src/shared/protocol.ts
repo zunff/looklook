@@ -158,6 +158,41 @@ export interface RoutingFields {
   from?: string;
 }
 
+/**
+ * 源视频控制：房主浏览器里那个「正在播放的标签页」可以暂停 / 继续。
+ *
+ * 这不是屏幕共享本身 —— MediaStream 永远不会被暂停（那样观众只会看到黑屏或卡死），
+ * 暂停的是源站标签页里的 <video>。控制能力只能由房主浏览器的
+ * `extensions/source-control` 扩展提供，所以所有指令都要先经过房主端确认。
+ */
+export type PlaybackAction = 'pause' | 'play' | 'toggle';
+
+/** 源视频状态为什么不可用 / 这条状态是怎么来的 */
+export type PlaybackStateReason =
+  | 'ok'
+  | 'unavailable'
+  | 'unsupported'
+  | 'error'
+  | 'pending'
+  | 'rate-limited';
+
+/**
+ * 房主端广播给观众的源视频状态。
+ *
+ * `paused` 是**权威状态**：只有扩展真的读到了源标签页里的 <video> 才会是布尔值。
+ * 没连扩展 / 找不到视频时必须是 null，绝不能拿本地预览的 paused 冒充。
+ */
+export interface PlaybackStateFields {
+  /** 扩展是否已连接、已配对并且读到了可控制的源视频 */
+  available: boolean;
+  paused: boolean | null;
+  reason: PlaybackStateReason;
+  /** 给用户看的简短说明（服务端会限制长度） */
+  message?: string;
+  /** 产生这条状态的时间戳（ms） */
+  at: number;
+}
+
 /** 这些消息服务端只做转发，不解析内容 */
 type SignalBody =
   | { type: 'offer'; channel: Channel; sdp: SessionDescription }
@@ -168,9 +203,33 @@ type SignalBody =
   | { type: 'voice-state'; on: boolean }
   | { type: 'camera-state'; on: boolean }
   | { type: 'chat'; text: string; at: number; danmaku?: boolean }
+  | { type: 'quality-request'; quality: 'auto' | '720p' | '1080p' }
+  | { type: 'quality-state'; quality: 'auto' | '720p' | '1080p'; sourceWidth: number; sourceHeight: number; sentWidth?: number; sentHeight?: number; limitation?: string }
+  /** 观众 / 房主界面发出的请求；只有房主端会真的执行 */
+  | { type: 'playback-command'; action: PlaybackAction }
+  /** 房主端广播的权威状态；观众发这个会被服务端丢掉 */
+  | ({ type: 'playback-state' } & PlaybackStateFields)
   | { type: 'ping'; t?: number };
 
 export type SignalMessage = SignalBody & RoutingFields;
+
+/** 源控制扩展不在了，房主端和观众端都要用同一条文案，别各写各的 */
+export const PLAYBACK_UNAVAILABLE_MESSAGE = '房主没有连接源控制扩展，无法暂停源视频';
+
+export const PLAYBACK_ACTIONS: readonly PlaybackAction[] = ['pause', 'play', 'toggle'];
+
+const PLAYBACK_REASONS: ReadonlySet<string> = new Set([
+  'ok',
+  'unavailable',
+  'unsupported',
+  'error',
+  'pending',
+  'rate-limited',
+]);
+
+export function isPlaybackAction(value: unknown): value is PlaybackAction {
+  return typeof value === 'string' && (PLAYBACK_ACTIONS as readonly string[]).includes(value);
+}
 
 export type AnyMessage = ServerMessage | SignalMessage;
 
@@ -200,6 +259,10 @@ const SIGNAL_TYPES = new Set<SignalMessage['type']>([
   'camera-state',
   'chat',
   'ping',
+  'quality-request',
+  'quality-state',
+  'playback-command',
+  'playback-state',
 ]);
 
 /**
@@ -218,6 +281,42 @@ export function isHostCommand(value: unknown): value is HostCommand {
   if (typeof value !== 'object' || value === null) return false;
   const type = (value as { type?: unknown }).type;
   return type === 'kick-viewer';
+}
+
+/**
+ * 运行期校验源控制指令。
+ *
+ * `isSignalMessage` 只认 `type`，一条 `{type:'playback-command', action:'rm -rf'}`
+ * 也能混过去；服务端和房主端都必须用这个函数再验一次动作白名单。
+ */
+export function isPlaybackCommand(
+  value: unknown,
+): value is Extract<SignalMessage, { type: 'playback-command' }> {
+  if (typeof value !== 'object' || value === null) return false;
+  const msg = value as { type?: unknown; action?: unknown };
+  return msg.type === 'playback-command' && isPlaybackAction(msg.action);
+}
+
+/**
+ * 运行期校验房主广播的源视频状态。
+ *
+ * 服务端靠它挡住伪造成房主状态的观众消息，房主/观众端收到广播时也再验一次 ——
+ * 这是一个「状态决定按钮长什么样」的字段，不能相信任何未经检查的 JSON。
+ */
+export function isPlaybackState(
+  value: unknown,
+): value is Extract<SignalMessage, { type: 'playback-state' }> {
+  if (typeof value !== 'object' || value === null) return false;
+  const msg = value as Record<string, unknown>;
+  if (msg.type !== 'playback-state') return false;
+  if (typeof msg.available !== 'boolean') return false;
+  if (msg.paused !== null && typeof msg.paused !== 'boolean') return false;
+  if (typeof msg.reason !== 'string' || !PLAYBACK_REASONS.has(msg.reason)) return false;
+  if (typeof msg.at !== 'number' || !Number.isFinite(msg.at)) return false;
+  if (msg.message !== undefined && (typeof msg.message !== 'string' || msg.message.length > 200)) {
+    return false;
+  }
+  return true;
 }
 
 /** 房间码：去掉了容易看错的 0/1/i/l/o */

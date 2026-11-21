@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>looklook 源视频控制</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <h1>looklook 源视频控制</h1>
+    <p class="lead">把一个 looklook 房主页和一个正在播视频的标签页配对。只控制 <code>&lt;video&gt;</code> 的暂停/继续，不读取媒体内容。</p>
+  </header>
+
+  <section id="status-card" class="card">
+    <div class="status-line"><span class="dot" id="status-dot"></span><strong id="status-title">未配对</strong></div>
+    <p id="status-detail" class="muted">选择下面两个标签页后点「配对」。</p>
+  </section>
+
+  <section class="card">
+    <label class="field">
+      <span>1 · looklook 房主页（必须是 <code>/host</code>）</span>
+      <select id="host-select"></select>
+    </label>
+    <label class="field">
+      <span>2 · 正在播放视频的源标签页</span>
+      <select id="source-select"></select>
+    </label>
+    <p class="hint" id="pick-hint"></p>
+    <div class="row">
+      <button id="pair" class="primary" type="button">配对并授权</button>
+      <button id="refresh" type="button">刷新</button>
+      <button id="unpair" type="button" class="ghost">解除配对</button>
+    </div>
+    <p class="message hidden" id="message" role="status"></p>
+  </section>
+
+  <footer>
+    <p>配对后，只有这一个房主页的标签页能发指令；关闭任一标签页会自动清理。跨域 iframe 里的播放器需要额外给嵌入站点授权，否则会明确显示「不支持」。</p>
+  </footer>
+
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

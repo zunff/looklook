@@ -1,3 +1,5 @@
+import { resolutionScale } from './video-quality.js';
+import type { VideoQuality } from './video-quality.js';
 import type { Channel, IceCandidate, IceServerConfig, SessionDescription, SignalMessage } from '../shared/protocol.js';
 
 /**
@@ -18,6 +20,7 @@ export interface PeerStats {
   fps?: number;
   rttMs?: number;
   lossPct?: number;
+  limitation?: string;
 }
 
 export interface PeerLinkOptions {
@@ -41,6 +44,8 @@ export class PeerLink {
   readonly pc: RTCPeerConnection;
 
   private readonly opts: PeerLinkOptions;
+  private quality: VideoQuality = 'auto';
+  private sourceHeight = 0;
   private tuning: Promise<void> = Promise.resolve();
   private pendingIce: IceCandidate[] = [];
   private makingOffer = false;
@@ -100,9 +105,14 @@ export class PeerLink {
   }
 
   /**
-   * 默认让浏览器在分辨率、帧率和码率之间均衡降级。
-   * 比强制维持分辨率更不容易在网络波动时出现卡顿。
+   * 优先保持源画面细节；码率上限仍由网络拥塞控制决定。
    */
+  setVideoQuality(quality: VideoQuality, sourceHeight: number): void {
+    this.quality = quality;
+    this.sourceHeight = sourceHeight;
+    this.setVideoBitrate(this.opts.videoBitrate ?? 8_000_000);
+  }
+
   setVideoBitrate(bitrate: number): void {
     this.opts.videoBitrate = bitrate;
     this.tuning = this.tuning.then(async () => {
@@ -119,6 +129,7 @@ export class PeerLink {
       if (encoding) {
         encoding.maxBitrate = this.opts.videoBitrate ?? 8_000_000;
         encoding.maxFramerate = this.opts.videoFramerate ?? 30;
+        encoding.scaleResolutionDownBy = resolutionScale(this.sourceHeight || sender.track?.getSettings?.().height || 0, this.quality);
       }
       params.degradationPreference = this.opts.degradationPreference ?? 'maintain-resolution';
       await sender.setParameters(params);
@@ -330,6 +341,7 @@ export class PeerLink {
       }
       this.lastOutBytes = outBytes;
       this.lastOutAt = now;
+      stats.limitation = out.qualityLimitationReason;
       if (out.frameWidth) stats.width = out.frameWidth;
       if (out.frameHeight) stats.height = out.frameHeight;
       if (out.framesPerSecond !== undefined) stats.fps = Math.round(out.framesPerSecond);

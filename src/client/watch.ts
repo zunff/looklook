@@ -1,3 +1,6 @@
+import { positionComposer } from './message-composer.js';
+import { movableChat } from './movable-chat.js';
+import type { VideoQuality } from './video-quality.js';
 /** 观众端：接收画面 + 双向语音 + 双向摄像头 */
 
 import { AudioLevel } from './audio-level.js';
@@ -12,10 +15,22 @@ import { setIcon } from './player-icons.js';
 import type { PeerStats } from './rtc.js';
 import { Signaling } from './signaling.js';
 import { must, setPill, toast, formatBitrate, canCaptureMic } from './ui.js';
-import type { AnyMessage, Channel, IceServerConfig, SignalMessage } from '../shared/protocol.js';
-import { MAX_VIEWERS_PER_ROOM, parseRoomId } from '../shared/protocol.js';
+import type { AnyMessage, Channel, IceServerConfig, PlaybackStateFields, SignalMessage } from '../shared/protocol.js';
+import {
+  MAX_VIEWERS_PER_ROOM,
+  PLAYBACK_UNAVAILABLE_MESSAGE,
+  isPlaybackState,
+  parseRoomId,
+} from '../shared/protocol.js';
 
 const els = {
+  composer: must("#message-composer"),
+  composerClose: must<HTMLButtonElement>("#composer-close"),
+  historyWrite: must<HTMLButtonElement>("#history-write"),
+  qualityInfo: must('#quality-info'),
+  statsToggle: must<HTMLButtonElement>('#stats-toggle'),
+  statsClose: must<HTMLButtonElement>('#stats-close'),
+  statsPanel: must('#stats-panel'),
   shell: must('#watch-shell'),
   stage: must("#watch-stage"),
   quickSend: must<HTMLButtonElement>("#quick-send"),
@@ -56,6 +71,8 @@ const els = {
   pbLive: must<HTMLButtonElement>('#pb-live'),
   pbDanmaku: must<HTMLInputElement>('#pb-danmaku'),
   pbStatus: must('#pb-status'),
+  pbSourceStatus: must('#pb-source-status'),
+  sourceBadge: must('#source-badge'),
   pbLandscape: must<HTMLButtonElement>('#pb-landscape'),
   pbFullscreen: must<HTMLButtonElement>('#pb-fullscreen'),
   pwForm: must<HTMLFormElement>('#pw-form'),
@@ -74,6 +91,20 @@ const VOLUME_KEY = 'looklook.volume';
 const VIEWER_ID_KEY = 'looklook.viewerId.';
 
 const roomId = parseRoomId(location.pathname, location.search);
+let requestedQuality: VideoQuality = 'auto';
+let sourceWidth = 0, sourceHeight = 0, sentWidth = 0, sentHeight = 0, qualityLimitation = '';
+function sendQualityPreference(): void { sendSignal({ type: 'quality-request', quality: 'auto' }); }
+function renderQualityInfo(): void {
+  const width = els.video.videoWidth, height = els.video.videoHeight;
+  const target = requestedQuality === 'auto' ? '自动（源分辨率上限）' : requestedQuality;
+  const parts = [`房主目标：${target}`, `房主采集：${sourceWidth && sourceHeight ? `${sourceWidth}×${sourceHeight}` : '等待数据'}`, `编码发送：${sentWidth && sentHeight ? `${sentWidth}×${sentHeight}` : '等待数据'}`, `实际接收：${width && height ? `${width}×${height}` : '等待画面'}`];
+  const wanted = requestedQuality === '720p' ? 720 : requestedQuality === '1080p' ? 1080 : 0;
+  if (wanted && sourceHeight && sourceHeight < wanted) parts.push('共享源低于目标：请房主放大源站视频，并确认源站清晰度；本选项不能补出源画面细节。');
+  if (qualityLimitation === 'bandwidth') parts.push('发送端正在受网络带宽限制。');
+  if (qualityLimitation === 'cpu') parts.push('发送端正在受编码性能限制。');
+  if (wanted && height && height < wanted && sourceHeight >= wanted) parts.push('实际未达到目标；可能受网络、编码或浏览器自适应限制。');
+  els.qualityInfo.textContent = parts.join('\n');
+}
 
 const state = {
   iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] as IceServerConfig[],
@@ -88,6 +119,16 @@ const state = {
   started: false,
   hostOnline: false,
   levelLoop: 0,
+  /** 房主广播的源视频权威状态 —— 不在收到确认前改按钮 */
+  playback: {
+    available: false,
+    paused: null,
+    reason: 'pending',
+    message: '等待房主的源控制状态',
+    at: Date.now(),
+  } as PlaybackStateFields,
+  playbackPending: false,
+  playbackPendingTimer: 0,
 };
 
 // ---------------------------------------------------------------- 遮罩
@@ -152,6 +193,18 @@ function setupChat(): void {
     emojiPanel: els.emojiPanel,
     danmakuCheckbox: els.sendDanmaku,
     emptyEl: els.chatEmpty,
+    canSend: () => {
+      if (state.signaling?.isOpen && state.hostOnline) return true;
+      toast('对方不在线，消息未发送，已保留输入');
+      return false;
+    },
+    onSubmitted: () => {
+      els.composer.classList.add('hidden');
+      els.emojiPanel.classList.add('hidden');
+      document.body.classList.remove('composing');
+      els.chatInput.blur();
+      updateViewport();
+    },
     onSend: (text, useDanmaku) => {
       sendSignal({ type: 'chat', text, at: Date.now(), danmaku: useDanmaku });
       if (useDanmaku) danmaku?.spawn(text);
@@ -328,6 +381,111 @@ async function attachMedia(stream: MediaStream): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- 源视频暂停/继续
+
+let sourceBadgeTimer = 0;
+
+function showSourceBadge(text: string, kind: '' | 'paused' | 'unavailable'): void {
+  window.clearTimeout(sourceBadgeTimer);
+  if (!text) {
+    els.sourceBadge.classList.add('hidden');
+    return;
+  }
+  els.sourceBadge.textContent = text;
+  els.sourceBadge.className = `source-badge${kind ? ' ' + kind : ''}`;
+  els.sourceBadge.classList.remove('hidden');
+  // 暂停是持续状态，一直显示；「不可用」只是提醒，过一会收掉
+  if (kind === 'unavailable') {
+    sourceBadgeTimer = window.setTimeout(() => els.sourceBadge.classList.add('hidden'), 6000);
+  }
+}
+
+/**
+ * 按钮跟着房主广播的**权威状态**走。
+ * 请求发出后先显示「处理中」，收到确认（或超时）才改图标 —— 不提前显示已暂停。
+ */
+function renderPlaybackControl(): void {
+  const playback = state.playback;
+
+  if (state.playbackPending) {
+    els.pbPlay.classList.remove('is-unavailable');
+    els.pbPlay.classList.add('is-pending');
+    els.pbPlay.setAttribute('aria-pressed', 'false');
+    setIcon(els.pbPlay, 'pause', '正在请求房主暂停 / 继续源视频');
+    els.pbSourceStatus.textContent = '源控制：正在等待房主确认…';
+    return;
+  }
+
+  els.pbPlay.classList.remove('is-pending');
+  els.pbPlay.classList.toggle('is-unavailable', !playback.available);
+
+  if (!playback.available) {
+    els.pbPlay.setAttribute('aria-pressed', 'false');
+    setIcon(els.pbPlay, 'pause', PLAYBACK_UNAVAILABLE_MESSAGE);
+    const waiting = playback.reason === 'pending';
+    els.pbSourceStatus.textContent = waiting
+      ? '源控制：等待房主'
+      : `源控制：${playback.message ?? PLAYBACK_UNAVAILABLE_MESSAGE}`;
+    if (waiting) showSourceBadge('', '');
+    else {
+      showSourceBadge(
+        playback.reason === 'unsupported' ? '源控制不支持这个播放器' : '源控制不可用',
+        'unavailable',
+      );
+    }
+    return;
+  }
+
+  const paused = playback.paused === true;
+  els.pbPlay.setAttribute('aria-pressed', String(paused));
+  setIcon(els.pbPlay, paused ? 'play' : 'pause', paused ? '继续源视频（房主源站）' : '暂停源视频（房主源站）');
+  els.pbSourceStatus.textContent = paused ? '源控制：源视频已暂停' : '源控制：源视频播放中';
+  showSourceBadge(paused ? '源视频已暂停' : '', paused ? 'paused' : '');
+}
+
+function markPlaybackUnavailable(message: string): void {
+  state.playbackPending = false;
+  window.clearTimeout(state.playbackPendingTimer);
+  state.playback = {
+    available: false,
+    paused: null,
+    reason: 'unavailable',
+    message,
+    at: Date.now(),
+  };
+  renderPlaybackControl();
+}
+
+/**
+ * 观众点暂停：只发一条请求给房主，由房主扩展去暂停源站视频。
+ * 不可用时明确提示，**绝不**暂停本地 MediaStream 来假装成功 ——
+ * 那样画面只是卡住，源站还在播，两边就不同步了。
+ */
+function requestSourcePlayback(): void {
+  if (state.playbackPending) return;
+
+  if (!state.playback.available) {
+    // 本地视频保持播放；只给状态提示
+    toast(state.playback.message ?? PLAYBACK_UNAVAILABLE_MESSAGE, 6000);
+    els.pbSourceStatus.textContent = `源控制：${state.playback.message ?? PLAYBACK_UNAVAILABLE_MESSAGE}`;
+    showSourceBadge('源控制不可用', 'unavailable');
+    return;
+  }
+
+  const paused = state.playback.paused;
+  const action = paused === true ? 'play' : paused === false ? 'pause' : 'toggle';
+  sendSignal({ type: 'playback-command', action });
+
+  state.playbackPending = true;
+  window.clearTimeout(state.playbackPendingTimer);
+  state.playbackPendingTimer = window.setTimeout(() => {
+    state.playbackPending = false;
+    renderPlaybackControl();
+    toast('房主端没有确认源视频状态，请稍后再试', 5000);
+  }, 6000);
+  renderPlaybackControl();
+}
+
 // ---------------------------------------------------------------- 麦克风
 
 async function toggleMic(): Promise<void> {
@@ -492,6 +650,7 @@ function renderStats(stats: PeerStats): void {
     kind = 'warn';
   }
   setStat(parts.join(' · '), kind);
+  renderQualityInfo();
   if (stats.width && stats.height) {
     document.title = `${stats.width}×${stats.height} · looklook`;
   }
@@ -549,12 +708,14 @@ function handleMessage(msg: AnyMessage): void {
         // 同步给 Signaling，页面内的自动重连不会退回「新观众」身份
         state.signaling?.setViewerId(msg.viewerId);
       }
+      sendQualityPreference();
       state.hostOnline = msg.peerOnline;
       if (state.hostOnline) {
         setStat('等待画面', 'warn');
         hideOverlay();
         resyncOutbound();
       } else {
+        markPlaybackUnavailable('房主还没开播，源控制暂不可用');
         showOverlay('房主还没开播', '房间存在，等房主开始共享后画面会自动出现', {
           showCode: false,
           hint: '这个页面会保持连接，不用刷新。',
@@ -562,7 +723,32 @@ function handleMessage(msg: AnyMessage): void {
       }
       break;
 
+    case 'quality-state':
+      requestedQuality = msg.quality;
+      sourceWidth = msg.sourceWidth; sourceHeight = msg.sourceHeight;
+      sentWidth = msg.sentWidth ?? sentWidth; sentHeight = msg.sentHeight ?? sentHeight; qualityLimitation = msg.limitation ?? '';
+      renderQualityInfo();
+      break;
+
+    case 'playback-state':
+      // 只认房主广播的权威状态；字段不合法就当作没收到
+      if (!isPlaybackState(msg)) break;
+      state.playback = {
+        available: msg.available,
+        paused: msg.paused,
+        reason: msg.reason,
+        ...(msg.message ? { message: msg.message } : {}),
+        at: msg.at,
+      };
+      if (state.playbackPending) {
+        state.playbackPending = false;
+        window.clearTimeout(state.playbackPendingTimer);
+      }
+      renderPlaybackControl();
+      break;
+
     case 'host-online':
+      sendQualityPreference();
       state.hostOnline = true;
       hideOverlay();
       resyncOutbound();
@@ -574,6 +760,7 @@ function handleMessage(msg: AnyMessage): void {
       closeLink('voice');
       closeLink('camera');
       setStat('房主离线', 'bad');
+      markPlaybackUnavailable('房主离线，源控制暂不可用');
       showOverlay('房主已离开', '房间还在，等房主重新开播就会自动恢复', {
         showCode: false,
         hint: '页面会保持连接，不需要刷新。',
@@ -586,6 +773,7 @@ function handleMessage(msg: AnyMessage): void {
       closeLink('voice');
       closeLink('camera');
       setStat('已被移出房间', 'bad');
+      markPlaybackUnavailable('已离开房间，源控制不可用');
       // 主动关掉，确保没有任何自动重连；服务端随后也会用 4006 关闭连接
       state.signaling?.close();
       showOverlay('你已被移出房间', '房主把你移出了这个房间，页面不会自动重连。', {
@@ -627,6 +815,7 @@ function handleMessage(msg: AnyMessage): void {
       if (!msg.channel || msg.channel === 'media') {
         closeLink('media');
         setStat('房主已停止共享', '');
+        markPlaybackUnavailable('房主已停止共享，源控制暂不可用');
         showOverlay('房主已停止共享', '房间还在，等房主重新开始共享，画面会自动恢复', {
           showCode: false,
           hint: '页面会保持连接，不需要刷新。',
@@ -653,10 +842,7 @@ function updateViewport(): void {
     els.stage.style.setProperty('--view-top', `${v?.offsetTop ?? 0}px`);
     window.dispatchEvent(new Event('stagechange'));
   }
-  els.shell.style.setProperty('--composer-left', `${v?.offsetLeft ?? 0}px`);
-  els.shell.style.setProperty('--composer-width', `${v?.width ?? window.innerWidth}px`);
-  els.shell.style.setProperty('--composer-height', `${v?.height ?? window.innerHeight}px`);
-  els.shell.style.setProperty('--keyboard-height', `${Math.max(0, window.innerHeight - (v?.height ?? window.innerHeight) - (v?.offsetTop ?? 0))}px`);
+  positionComposer(els.composer);
   els.pbLandscape.setAttribute('aria-pressed', String(landscapeRequested));
 }
 async function toggleFullscreen(): Promise<void> {
@@ -784,8 +970,14 @@ function applyVolume(value: number): void {
 }
 
 async function init(): Promise<void> {
+  els.statsToggle.addEventListener('click', () => els.statsPanel.classList.toggle('hidden'));
+  els.statsClose.addEventListener('click', () => els.statsPanel.classList.add('hidden'));
+  setIcon(els.statsToggle, 'info', '清晰度与连接详情');
+  setIcon(els.statsClose, 'close', '关闭连接详情');
+  renderQualityInfo();
   els.roomCode.textContent = roomId ?? '—';
-  setIcon(els.pbPlay, 'pause', '暂停共享画面（语音继续）');
+  setIcon(els.pbPlay, 'pause', '暂停源视频（房主源站）');
+  renderPlaybackControl();
   setIcon(els.pbLive, 'live', '追上最新画面');
   setIcon(els.pbLandscape, 'landscape', '切换横屏');
   setIcon(els.pbFullscreen, 'fullscreen', '切换全屏');
@@ -800,6 +992,7 @@ async function init(): Promise<void> {
   renderCameraButton();
   renderMicButton();
   setupChat();
+  movableChat(els.chatPanel, must<HTMLButtonElement>("#chat-compact"));
   await loadIceServers();
 
   if (!roomId) {
@@ -835,18 +1028,41 @@ async function init(): Promise<void> {
   });
   applyVolume(Number(localStorage.getItem(VOLUME_KEY) ?? '1'));
 
-  const closeChat = (): void => {
-    els.chatPanel.classList.add('hidden');
+  const closeComposer = (): void => {
+    els.composer.classList.add('hidden');
     els.emojiPanel.classList.add('hidden');
     document.body.classList.remove('composing');
     els.chatInput.blur();
     updateViewport();
   };
+  const closePanels = (): void => {
+    closeComposer();
+    for (const panel of [els.chatPanel, els.statsPanel, els.volumePanel]) panel.classList.add('hidden');
+  };
+  const openComposer = (): void => {
+    document.body.classList.remove('bars-hidden');
+    for (const panel of [els.chatPanel, els.statsPanel, els.volumePanel]) panel.classList.add('hidden');
+    document.body.classList.add('composing');
+    els.composer.classList.remove('hidden');
+    positionComposer(els.composer);
+    chat?.focusInput();
+    requestAnimationFrame(() => positionComposer(els.composer));
+  };
+  els.composerClose.addEventListener('click', closeComposer);
+  els.historyWrite.addEventListener('click', openComposer);
   els.chatToggle.addEventListener('click', () => {
-    if (!els.chatPanel.classList.contains('hidden')) { closeChat(); return; }
-    els.chatPanel.classList.remove('quick-compose', 'hidden');
+    const open = els.chatPanel.classList.contains('hidden');
+    closePanels();
+    if (open) els.chatPanel.classList.remove('hidden');
   });
-  els.chatClose.addEventListener('click', closeChat);
+  els.chatClose.addEventListener('click', () => els.chatPanel.classList.add('hidden'));
+  els.quickSend.addEventListener('click', openComposer);
+  const hideControls = (): void => {
+    closePanels();
+    document.body.classList.add('bars-hidden');
+  };
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') closePanels(); });
+  new ResizeObserver(() => positionComposer(els.composer)).observe(els.composer);
 
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
@@ -877,16 +1093,9 @@ async function init(): Promise<void> {
       ? (playbackBufferMs ? '平稳模式：缓冲目标约 1 秒，实际延迟由浏览器决定' : '已切换实时模式，可点 ⟳ 追赶最新画面')
       : '当前浏览器不支持全部媒体的缓冲设置，保持自动缓冲');
   });
-  els.pbPlay.addEventListener('click', () => {
-    if (els.video.paused) void els.video.play().catch(() => {});
-    else els.video.pause();
-  });
-  els.video.addEventListener('play', () => {
-    setIcon(els.pbPlay, 'pause', '暂停共享画面（语音继续）');
-  });
-  els.video.addEventListener('pause', () => {
-    setIcon(els.pbPlay, 'play', '播放共享画面');
-  });
+  els.pbPlay.addEventListener('click', () => requestSourcePlayback());
+  // 不再用原生 video 的 play/pause 事件改按钮：按钮控制的是房主源站，
+  // 不是本地这路 MediaStream。本地自动播放失败时另有遮罩处理。
 
   // 两个弹幕开关互相同步
   const syncDanmaku = (on: boolean): void => {
@@ -901,7 +1110,10 @@ async function init(): Promise<void> {
   els.pbFullscreen.addEventListener('click', () => void toggleFullscreen());
 
   // 点画面隐藏/显示所有浮层 —— 手机上地方小，得能一键让路
-  els.video.addEventListener('click', () => document.body.classList.toggle('bars-hidden'));
+  els.video.addEventListener('click', () => {
+    if (document.body.classList.contains('bars-hidden')) document.body.classList.remove('bars-hidden');
+    else hideControls();
+  });
   els.video.addEventListener('dblclick', () => void toggleFullscreen());
   els.video.addEventListener('playing', hideOverlay);
 
@@ -942,8 +1154,8 @@ async function init(): Promise<void> {
   window.visualViewport?.addEventListener('scroll', updateViewport);
   window.addEventListener('resize', updateViewport);
   // 只有明确收起才退出编辑状态；Send / 表情和系统收键盘都不改变舞台。
-  els.chatInput.addEventListener('focus', () => { document.body.classList.add('composing'); updateViewport(); });
-  els.quickSend.addEventListener('click', () => { els.chatPanel.classList.remove('hidden'); els.chatPanel.classList.add('quick-compose'); chat?.focusInput(); });
+  els.chatInput.addEventListener('focus', () => { document.body.classList.add('composing'); positionComposer(els.composer); });
+
   let token: string | null = null;
   try { token = sessionStorage.getItem('looklook.token.' + roomId); } catch { /* storage unavailable */ }
   if (token) { state.token = token; startConnection(); } else await checkRoomPassword();

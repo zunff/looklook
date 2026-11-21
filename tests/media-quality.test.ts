@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PeerLink, mediaBitrateForViewers } from '../src/client/rtc.ts';
+import { PeerLink, mediaBitrateForViewers } from '../dist/public/client/rtc.js';
 
 test('media bitrate caps follow viewer count', () => {
   assert.equal(mediaBitrateForViewers(0), 8_000_000);
@@ -28,5 +28,14 @@ test('sender bitrate updates serialize without renegotiation and preserve resolu
     assert.equal(parameters.encodings[0].maxBitrate, 4_500_000);
     assert.equal(parameters.degradationPreference, 'maintain-resolution');
     assert(changes.length >= 1);
+    link.setVideoQuality('720p', 1080);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(parameters.encodings[0].scaleResolutionDownBy, 1.5);
+    link.setVideoQuality('1080p', 270);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(parameters.encodings[0].scaleResolutionDownBy, 1);
+    link.setVideoQuality('auto', 1080);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(parameters.encodings[0].scaleResolutionDownBy, 1);
   } finally { globalThis.RTCPeerConnection = previous; }
 });

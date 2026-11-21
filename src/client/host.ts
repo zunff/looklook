@@ -1,3 +1,5 @@
+import { isVideoQuality } from './video-quality.js';
+import type { VideoQuality } from './video-quality.js';
 /** 房主端：标签页画面 / 麦克风 / 摄像头，每个通道一条独立 PeerConnection */
 
 import { AudioLevel } from './audio-level.js';
@@ -11,13 +13,22 @@ import { Mic } from './mic.js';
 import { PeerLink, mediaBitrateForViewers } from './rtc.js';
 import type { PeerStats } from './rtc.js';
 import { Signaling } from './signaling.js';
+import { SourceControlClient } from './source-control.js';
+import type { SourceControlState } from './source-control.js';
 import { must, setPill, toast, formatBitrate, canCaptureMic } from './ui.js';
-import type { AnyMessage, Channel, IceServerConfig, SignalMessage, ViewerInfo } from '../shared/protocol.js';
-import { MAX_VIEWERS_PER_ROOM } from '../shared/protocol.js';
+import type { AnyMessage, Channel, IceServerConfig, PlaybackAction, SignalMessage, ViewerInfo } from '../shared/protocol.js';
+import { MAX_VIEWERS_PER_ROOM, PLAYBACK_UNAVAILABLE_MESSAGE, isPlaybackCommand } from '../shared/protocol.js';
+
+let hostQuality: VideoQuality = 'auto';
+let hostBitrate = 0;
+let qualityUpdate: Promise<void> = Promise.resolve();
 
 const STORAGE_KEY = 'looklook.host';
 
 const els = {
+  quality: must<HTMLSelectElement>('#host-quality'),
+  bitrate: must<HTMLSelectElement>('#host-bitrate'),
+  qualityStatus: must('#host-quality-status'),
   stage: must('#host-stage'),
   fullscreen: must<HTMLButtonElement>('#host-fullscreen'),
   chatClose: must<HTMLButtonElement>('#host-chat-close'),
@@ -34,6 +45,8 @@ const els = {
   wsPill: must('#ws-pill'),
   peerPill: must('#peer-pill'),
   voicePill: must('#voice-pill'),
+  sourcePill: must('#source-pill'),
+  hostPlayback: must<HTMLButtonElement>('#host-playback'),
   micBtn: must<HTMLButtonElement>('#mic-btn'),
   micLevel: must('#mic-level'),
   cameraBtn: must<HTMLButtonElement>('#camera-btn'),
@@ -108,7 +121,25 @@ const state = {
   lastVideoAt: 0,
   captureBlocked: false,
   capability: detectCaptureCapability(),
+  /** 源视频控制扩展的页面侧客户端；由 setupSourceControl() 创建 */
+  sourceControl: null as SourceControlClient | null,
+  sourceState: {
+    available: false,
+    paused: null,
+    reason: 'pending',
+    message: '正在检测源控制扩展…',
+    at: Date.now(),
+    connected: false,
+  } as SourceControlState,
+  /** 已经发出请求、还没收到扩展确认 —— 这期间按钮显示「处理中」，不预判暂停 */
+  sourcePending: false,
+  sourcePendingTimer: 0,
+  /** 观众请求源控制的节流时间戳 */
+  lastViewerSourceAt: 0,
 };
+
+/** 上一次广播给观众的源状态，没变就不重复发 */
+let lastPlaybackBroadcastKey = '';
 
 /** 房主的语音/摄像头画面同一时间只能显示一个观众，记住来源方便清理 */
 let remoteVoiceViewerId: string | null = null;
@@ -140,6 +171,145 @@ function setupChat(): void {
       if (useDanmaku) danmaku?.spawn(text);
     },
   });
+}
+
+// ---------------------------------------------------------------- 源视频控制
+
+/**
+ * 源站视频的暂停/继续由房主浏览器的扩展执行。
+ *
+ * 房主端只做两件事：把权威状态广播给观众、把请求转给扩展。
+ * 没有扩展时**绝不会**去暂停本地 MediaStream —— 那只会让观众看到卡死的画面，
+ * 而不是真正的「源视频暂停」。
+ */
+function setupSourceControl(): void {
+  if (state.sourceControl) return;
+
+  state.sourceControl = new SourceControlClient({
+    onState: (next) => {
+      state.sourceState = next;
+      // 轮询心跳也会推状态，不能拿它清 pending —— 只有指令的 result 或超时能清，
+      // 否则请求刚发出时的心跳会把「处理中」提前收掉。
+      renderSourceControl();
+      broadcastPlaybackState();
+    },
+    onResult: (result) => {
+      if (state.sourcePending) {
+        state.sourcePending = false;
+        window.clearTimeout(state.sourcePendingTimer);
+        renderSourceControl();
+      }
+      if (!result.ok && result.error && result.error !== 'rate-limited') {
+        toast(`源视频控制失败：${result.error}`, 7000);
+      }
+    },
+  });
+  renderSourceControl();
+}
+
+function renderSourceControl(): void {
+  const source = state.sourceState;
+
+  if (state.sourcePending) {
+    els.hostPlayback.textContent = '⏳ 处理中…';
+    els.hostPlayback.disabled = true;
+    els.hostPlayback.setAttribute('aria-pressed', 'false');
+    setPill(els.sourcePill, '源控制处理中', 'warn');
+    return;
+  }
+
+  if (!source.available) {
+    els.hostPlayback.textContent = '⏸ 暂停源视频';
+    els.hostPlayback.disabled = true;
+    els.hostPlayback.setAttribute('aria-pressed', 'false');
+    els.hostPlayback.title = source.message ?? PLAYBACK_UNAVAILABLE_MESSAGE;
+    if (source.reason === 'pending') {
+      setPill(els.sourcePill, '源控制检测中', 'warn');
+      return;
+    }
+    const unsupported = source.reason === 'unsupported';
+    setPill(els.sourcePill, unsupported ? '源控制不支持' : '源控制未连接', unsupported ? 'warn' : 'bad');
+    return;
+  }
+
+  const paused = source.paused === true;
+  els.hostPlayback.disabled = false;
+  els.hostPlayback.textContent = paused ? '▶ 继续源视频' : '⏸ 暂停源视频';
+  els.hostPlayback.setAttribute('aria-pressed', String(paused));
+  els.hostPlayback.title = source.message
+    ?? (paused ? '继续源站里的视频' : '暂停源站里的视频');
+  setPill(els.sourcePill, paused ? '源视频已暂停' : '源视频播放中', paused ? 'warn' : 'ok');
+}
+
+/** 房主端是状态的唯一出口：只有它广播播放状态，观众不能直接改 */
+function broadcastPlaybackState(force = false): void {
+  const source = state.sourceState;
+  const paused = source.available ? source.paused : null;
+  const key = `${source.available}|${paused}|${source.reason}|${source.message ?? ''}`;
+  if (!force && key === lastPlaybackBroadcastKey) return;
+  lastPlaybackBroadcastKey = key;
+
+  sendSignal({
+    type: 'playback-state',
+    available: source.available,
+    paused,
+    reason: source.reason,
+    ...(source.message ? { message: source.message.slice(0, 200) } : {}),
+    at: Date.now(),
+  });
+}
+
+function requestPlayback(action: PlaybackAction, trigger: 'host' | 'viewer'): void {
+  // 观众的请求要有边界：房主自己的点击不额外限流（扩展后台还有 500ms 闸门）。
+  // 限流放在最前面，扩展不可用时也不会被连点刷出一串广播。
+  if (trigger === 'viewer') {
+    const now = Date.now();
+    if (now - state.lastViewerSourceAt < 1000) {
+      broadcastPlaybackState(true);
+      return;
+    }
+    state.lastViewerSourceAt = now;
+  }
+
+  const source = state.sourceState;
+
+  if (!source.available || !state.sourceControl) {
+    toast(PLAYBACK_UNAVAILABLE_MESSAGE, 6000);
+    // 顺带把「不可用」再广播一次，新观众 / 点了按钮的观众能立刻看到原因
+    broadcastPlaybackState(true);
+    return;
+  }
+
+  if (state.sourcePending) {
+    if (trigger === 'viewer') broadcastPlaybackState(true);
+    return;
+  }
+
+  const result = state.sourceControl.request(action);
+  if (!result.sent) {
+    state.sourceState = {
+      ...source,
+      available: false,
+      paused: null,
+      reason: 'unavailable',
+      message: '源控制扩展没有响应，请确认扩展已安装并配对',
+      at: Date.now(),
+      connected: false,
+    };
+    renderSourceControl();
+    broadcastPlaybackState(true);
+    toast(PLAYBACK_UNAVAILABLE_MESSAGE, 6000);
+    return;
+  }
+
+  state.sourcePending = true;
+  window.clearTimeout(state.sourcePendingTimer);
+  state.sourcePendingTimer = window.setTimeout(() => {
+    state.sourcePending = false;
+    renderSourceControl();
+    toast('源控制扩展没有确认状态，请检查源标签页是否还在播放', 7000);
+  }, 6000);
+  renderSourceControl();
 }
 
 // ---------------------------------------------------------------- 房间
@@ -203,6 +373,13 @@ async function createRoom(): Promise<void> {
 
 function applyRoom(room: { roomId: string; hostKey: string }): void {
   state.roomId = room.roomId;
+  hostQuality = 'auto'; hostBitrate = 0;
+  try {
+    const saved = JSON.parse(localStorage.getItem('looklook.hostQuality.' + room.roomId) ?? '{}');
+    if (isVideoQuality(saved.quality)) hostQuality = saved.quality;
+    if ([0,4,6,8,12].includes(saved.bitrate)) hostBitrate = saved.bitrate;
+  } catch { /* 未保存 */ }
+  els.quality.value = hostQuality; els.bitrate.value = String(hostBitrate);
   state.hostKey = room.hostKey;
 
   const watchUrl = new URL(`/w/${room.roomId}`, location.origin).toString();
@@ -228,6 +405,40 @@ async function copyLink(): Promise<void> {
     sel?.addRange(range);
     toast('请按 ⌘C 复制已选中的链接');
   }
+}
+
+function hostBitrateTarget(): number { return hostBitrate ? hostBitrate * 1_000_000 : mediaBitrateForViewers(state.viewers.length); }
+function sendHostQuality(viewerId: string): void {
+  const settings = state.stream?.getVideoTracks()[0]?.getSettings();
+  sendTo(viewerId, { type: 'quality-state', quality: hostQuality, sourceWidth: settings?.width ?? 0, sourceHeight: settings?.height ?? 0 });
+}
+async function applyHostQuality(): Promise<void> {
+  const track = state.stream?.getVideoTracks()[0];
+  if (!track) { els.qualityStatus.textContent = '已保存，下次共享自动应用。'; return; }
+  const height = hostQuality === '720p' ? 720 : 1080;
+  try {
+    // min 限制在取得权限后应用，要求真实采集尺寸，不用 ideal 假装生效。
+    await track.applyConstraints(hostQuality === 'auto'
+      ? { width: {ideal:1920,max:1920}, height:{ideal:1080,max:1080}, frameRate:{ideal:30,max:30} }
+      : { width:{min:height*16/9,ideal:height*16/9,max:height*16/9}, height:{min:height,ideal:height,max:height}, frameRate:{ideal:30,max:30} });
+  } catch {
+    toast('共享源不支持所选采集尺寸，将保留实际画面；请放大源站视频或重新选择共享标签页');
+  }
+  const actual = track.getSettings();
+  for (const [id, links] of state.viewerLinks) {
+    links.media?.setVideoQuality(hostQuality, actual.height ?? 0);
+    links.media?.setVideoBitrate(hostBitrateTarget());
+    sendHostQuality(id);
+  }
+  els.qualityStatus.textContent = `目标 ${hostQuality} · 实际采集 ${actual.width ?? '?'}×${actual.height ?? '?'} · 每路码率上限 ${(hostBitrateTarget()/1e6).toFixed(1)} Mbps（非保证值）`;
+}
+function queueHostQuality(): void {
+  if (!isVideoQuality(els.quality.value)) return;
+  hostQuality = els.quality.value;
+  const bitrate = Number(els.bitrate.value);
+  hostBitrate = [0,4,6,8,12].includes(bitrate) ? bitrate : 0;
+  try { if(state.roomId) localStorage.setItem('looklook.hostQuality.'+state.roomId,JSON.stringify({quality:hostQuality,bitrate:hostBitrate})); } catch { toast('浏览器存储不可用，无法记住设置'); }
+  qualityUpdate = qualityUpdate.then(applyHostQuality).catch(() => toast('应用画质设置失败，请重试'));
 }
 
 // ---------------------------------------------------------------- 采集
@@ -292,7 +503,8 @@ async function startCapture(): Promise<void> {
   const [videoTrack] = stream.getVideoTracks();
   if (videoTrack) {
     // 影视内容优先流畅度，掉帧比掉清晰度更难受
-    videoTrack.contentHint = 'motion';
+    videoTrack.contentHint = 'detail';
+    await applyHostQuality();
     videoTrack.addEventListener('ended', () => stopCapture('你停止了共享'));
   } else {
     toast('没有拿到视频轨道');
@@ -354,7 +566,7 @@ function newLink(channel: Channel, viewerId: string): PeerLink {
     // 观众侧是 polite，房主侧不是 —— 冲突时总让步给观众，避免两边互相回滚
     polite: false,
     // 摄像头是画中画小窗，别让它抢走屏幕共享的码率
-    videoBitrate: isCamera ? 1_200_000 : mediaBitrateForViewers(state.viewers.length),
+    videoBitrate: isCamera ? 1_200_000 : hostBitrateTarget(),
     videoFramerate: isCamera ? 24 : 30,
     degradationPreference: isCamera ? 'balanced' : 'maintain-resolution',
     // 每条连接只对应一个观众，SDP/ICE 必须带 to，绝不能广播
@@ -377,7 +589,11 @@ function newLink(channel: Channel, viewerId: string): PeerLink {
       }
     },
     onStats: (stats) => {
-      if (channel === 'media') renderMediaStats(stats);
+      if (channel === 'media') {
+        renderMediaStats(stats);
+        const source = state.stream?.getVideoTracks()[0]?.getSettings();
+        sendTo(viewerId, { type: 'quality-state', quality: hostQuality, sourceWidth: source?.width ?? 0, sourceHeight: source?.height ?? 0, sentWidth: stats.width, sentHeight: stats.height, limitation: stats.limitation });
+      }
     },
     onTrack: (stream) => {
       if (channel === 'camera') attachRemoteCamera(stream, viewerId);
@@ -450,6 +666,7 @@ function openMediaLink(viewerId: string): void {
   for (const track of stream.getTracks()) {
     link.addTrack(track, stream);
   }
+  link.setVideoQuality(hostQuality, stream.getVideoTracks()[0]?.getSettings().height ?? 0);
   link.startStats();
   // addTrack 会触发 onnegotiationneeded，带 to 的 offer 自动发出去
 }
@@ -497,6 +714,7 @@ function closeViewer(viewerId: string): void {
   closeLink('voice', viewerId);
   closeLink('camera', viewerId);
   state.viewerLinks.delete(viewerId);
+
   if (remoteVoiceViewerId === viewerId) clearRemoteVoice();
 }
 
@@ -761,6 +979,8 @@ function resetMediaStats(): void {
 
 function renderMediaStats(stats: PeerStats): void {
   els.statBitrate.textContent = formatBitrate(stats.outBitrateBps);
+  const source = state.stream?.getVideoTracks()[0]?.getSettings();
+  els.qualityStatus.textContent = `目标 ${hostQuality} · 实际采集 ${source?.width ?? '?'}×${source?.height ?? '?'} · 编码发送 ${stats.width ?? '?'}×${stats.height ?? '?'} · 上限 ${(hostBitrateTarget()/1e6).toFixed(1)} Mbps · ${stats.limitation === 'cpu' ? '编码性能受限' : stats.limitation === 'bandwidth' ? '网络带宽受限' : '浏览器自适应'}`;
   if (stats.width && stats.height) els.statRes.textContent = `${stats.width}×${stats.height}`;
   if (stats.fps !== undefined) els.statFps.textContent = `${stats.fps} fps`;
   if (stats.rttMs !== undefined) els.statRtt.textContent = `${stats.rttMs} ms`;
@@ -866,7 +1086,7 @@ function syncViewerLinks(): void {
     }
   }
 
-  for (const links of state.viewerLinks.values()) links.media?.setVideoBitrate(mediaBitrateForViewers(state.viewers.length));
+  for (const links of state.viewerLinks.values()) links.media?.setVideoBitrate(hostBitrateTarget());
   setPeerOnline(state.viewers.length > 0);
 }
 
@@ -902,12 +1122,26 @@ function connectSignaling(): void {
 
 function handleMessage(msg: AnyMessage): void {
   switch (msg.type) {
+    case 'quality-request': // 兼容旧观众，仅回传房主目标，不允许更改房主设置。
+      if (msg.from) sendHostQuality(msg.from);
+      break;
+    case 'playback-command': {
+      // 观众的暂停/继续请求：只接受房间里已知的观众，且由房主统一节流
+      if (!isPlaybackCommand(msg)) break;
+      if (!msg.from || !state.viewers.some((viewer) => viewer.viewerId === msg.from)) break;
+      requestPlayback(msg.action, 'viewer');
+      break;
+    }
+    case 'playback-state':
+      // 播放状态只有房主能广播，收到别人的一律忽略（服务端也已经挡了一层）
+      break;
     case 'hello':
       // 房主重连时拿到的是一份完整名单，按它重建每条观众连接
       if (msg.role !== 'host') break;
       state.maxViewers = msg.maxViewers;
       applyViewerList(msg.viewers);
       resyncOutbound();
+      broadcastPlaybackState(true);
       break;
 
     case 'viewer-list':
@@ -923,6 +1157,8 @@ function handleMessage(msg: AnyMessage): void {
       // 新观众不知道房主当前的麦克风/摄像头开关状态，补一条广播
       if (state.mic.isOpen) sendSignal({ type: 'voice-state', on: !state.mic.muted });
       if (state.camera.isOpen) sendSignal({ type: 'camera-state', on: state.camera.enabled });
+      // 源视频状态也补一份，否则新观众那边的暂停按钮不知道能不能用
+      broadcastPlaybackState(true);
       if (!state.stream) toast('有观众进入房间，点「选择标签页并开始」');
       break;
 
@@ -1049,7 +1285,10 @@ async function loadIceServers(): Promise<void> {
 }
 
 async function init(): Promise<void> {
+  els.quality.addEventListener('change', queueHostQuality);
+  els.bitrate.addEventListener('change', queueHostQuality);
   await loadIceServers();
+  setupSourceControl();
 
   // 浏览器能力问题要在动手之前讲清楚 —— 尤其是 Safari/Firefox 根本没有「标签页音频」
   const capability = state.capability;
@@ -1065,6 +1304,11 @@ async function init(): Promise<void> {
   els.copyLink.addEventListener('click', () => void copyLink());
   els.startCapture.addEventListener('click', () => void startCapture());
   els.stopCapture.addEventListener('click', () => stopCapture());
+  els.hostPlayback.addEventListener('click', () => {
+    // 明确按当前权威状态发 pause/play；状态未知时交给扩展自己判断
+    const paused = state.sourceState.available ? state.sourceState.paused : null;
+    requestPlayback(paused === true ? 'play' : paused === false ? 'pause' : 'toggle', 'host');
+  });
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
   els.volumeSlider.addEventListener('input', () => applyVolume(Number(els.volumeSlider.value)));
@@ -1141,6 +1385,7 @@ async function init(): Promise<void> {
     state.stream?.getTracks().forEach((t) => t.stop());
     state.mic.close();
     state.signaling?.close();
+    state.sourceControl?.dispose();
   });
 
   // 排查用的只读快照，刻意不暴露 hostKey
@@ -1167,6 +1412,13 @@ async function init(): Promise<void> {
       audioTracks: state.stream?.getAudioTracks().length ?? 0,
       sharedLevel: state.sharedAudio?.sample() ?? 0,
       warning: state.warning,
+      sourceControl: {
+        connected: state.sourceState.connected,
+        available: state.sourceState.available,
+        paused: state.sourceState.paused,
+        reason: state.sourceState.reason,
+        pending: state.sourcePending,
+      },
       media: primary?.media?.pc.connectionState ?? null,
       voice: primary?.voice?.pc.connectionState ?? null,
       voiceRecvAudio:

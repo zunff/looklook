@@ -23,6 +23,7 @@ export interface ChatOptions {
   emptyEl?: HTMLElement | null;
   onSend: (text: string, useDanmaku: boolean) => void;
   canSend?: () => boolean;
+  onSubmitted?: () => void;
 }
 
 const MAX_LENGTH = 300;
@@ -87,6 +88,20 @@ export class Chat {
       event.preventDefault();
       event.stopPropagation();
       pressed = true;
+      // 发送/表情使布局改变时，兼容 click 可能落到下方视频，不能只在原按钮拦截。
+      const clear = (): void => {
+        document.removeEventListener('click', swallow, true);
+        document.removeEventListener('pointerdown', clear, true);
+        document.removeEventListener('touchstart', clear, true);
+        document.removeEventListener('keydown', clear, true);
+        pressed = false;
+      };
+      const swallow = (click: MouseEvent): void => { click.preventDefault(); click.stopImmediatePropagation(); clear(); };
+      document.addEventListener('click', swallow, true);
+      if (typeof PointerEvent !== 'undefined') document.addEventListener('pointerdown', clear, true);
+      else document.addEventListener('touchstart', clear, true);
+      document.addEventListener('keydown', clear, true);
+      window.setTimeout(clear, 700);
       action();
     };
     if ('PointerEvent' in window) button.addEventListener('pointerdown', press);
@@ -151,6 +166,7 @@ export class Chat {
     this.opts.onSend(text, this.opts.danmakuCheckbox.checked);
     this.opts.inputEl.value = '';
     this.opts.emojiPanel.classList.add('hidden');
+    this.opts.onSubmitted?.();
   }
 
   private push(message: ChatMessage): void {
