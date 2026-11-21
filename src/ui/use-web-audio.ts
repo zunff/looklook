@@ -47,22 +47,15 @@ export function useWebAudio(gain: VolumeGain): WebAudioState {
       void gain.resume().then((ok) => setReady(ok));
     };
 
-    document.addEventListener('pointerdown', onGesture, true);
-    document.addEventListener('touchend', onGesture, true);
+    // 覆盖面尽量宽：手势类型在不同 iOS 版本上认的不一样，
+    // touchstart 最先触发，click/keydown 兜住 webview 里拿不到 pointer 的情况
+    const GESTURES = ['pointerdown', 'touchstart', 'touchend', 'click', 'keydown'] as const;
+    for (const type of GESTURES) document.addEventListener(type, onGesture, true);
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
 
-    // 开屏先试一把：用户之前对这个站点交互过的话，浏览器会直接放行
-    const activation = (navigator as { userActivation?: { hasBeenActive: boolean } }).userActivation;
-    if (!activation || activation.hasBeenActive) {
-      void gain.resume().then((ok) => {
-        if (ok) setReady(true);
-      });
-    }
-
     return () => {
-      document.removeEventListener('pointerdown', onGesture, true);
-      document.removeEventListener('touchend', onGesture, true);
+      for (const type of GESTURES) document.removeEventListener(type, onGesture, true);
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onVisible);
     };

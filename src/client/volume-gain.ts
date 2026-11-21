@@ -72,16 +72,57 @@ export class VolumeGain {
           if (this.ctx?.state !== 'running') this.stale = true;
         };
       }
-      if (this.ctx.state !== 'running') await this.ctx.resume().catch(() => {});
-      // 起不来不判死刑：iOS 上经常要用户多点一下才肯给音频会话，
-      // 上层下一次手势会再调一次，期间声音继续走媒体元素
-      if (this.ctx.state !== 'running') return false;
+      if (this.ctx.state !== 'running') {
+        const started = await this.waitRunning();
+        // 起不来不判死刑：iOS 上经常要用户多点一下才肯给音频会话，
+        // 上层下一次手势会再调一次，期间声音继续走媒体元素
+        if (!started) return false;
+      }
       // 上下文活了：把登记的流一次性接上（刚重建过就重接一遍）
       this.sync();
       return true;
     } catch {
       return false;
     }
+  }
+
+  /**
+   * 等上下文真的变成 running。
+   *
+   * 直接 `await resume()` 之后立刻读 `state` 会误判：iOS 上 promise 有时比
+   * 状态更新先到。所以以 statechange 为准，超时就先认输（下次手势再试）。
+   */
+  private waitRunning(ms = 1000): Promise<boolean> {
+    const ctx = this.ctx;
+    if (!ctx) return Promise.resolve(false);
+    if (ctx.state === 'running') return Promise.resolve(true);
+    // 极简实现/测试替身没有事件接口时，退回「resume 之后看一眼」
+    if (typeof ctx.addEventListener !== 'function') {
+      return Promise.resolve()
+        .then(() => ctx.resume())
+        .then(
+          () => ctx.state === 'running',
+          () => ctx.state === 'running',
+        );
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ctx.removeEventListener('statechange', onChange);
+        resolve(ok);
+      };
+      const onChange = (): void => {
+        if (ctx.state === 'running') done(true);
+      };
+      const timer = setTimeout(() => done(ctx.state === 'running'), ms);
+      ctx.addEventListener('statechange', onChange);
+      void ctx.resume().catch(() => {
+        /* 被拦下就等超时；下次手势再试 */
+      });
+    });
   }
 
   /**
