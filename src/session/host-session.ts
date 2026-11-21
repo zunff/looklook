@@ -63,6 +63,8 @@ export interface HostSnapshot {
   sourceTitle: string;
   chatUnread: number;
   volume: number;
+  /** 麦克风发送增益，0–2 */
+  micGain: number;
 }
 
 interface ViewerLinks {
@@ -101,6 +103,7 @@ function initialSnapshot(): HostSnapshot {
     sourceTitle: PLAYBACK_UNAVAILABLE_MESSAGE,
     chatUnread: 0,
     volume: 1,
+    micGain: 1,
   };
 }
 
@@ -185,6 +188,7 @@ export class HostSession {
 
     const volume = Number(localStorage.getItem(VOLUME_KEY) ?? '1');
     this.patch({ volume: Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1 });
+    this.patch({ micGain: this.mic.gain });
 
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) {
@@ -612,6 +616,12 @@ export class HostSession {
     this.patch({ volume });
   }
 
+  /** 调「我说话的响声」，持久化，下次进来还是这个值 */
+  setMicGain(value: number): void {
+    this.mic.setGain(value);
+    this.patch({ micGain: this.mic.gain });
+  }
+
   // ---------------------------------------------------------------- 画质
 
   setQuality(quality: VideoQuality, bitrate: number): void {
@@ -771,7 +781,7 @@ export class HostSession {
   private resyncOutbound(viewerId?: string): void {
     const ids = viewerId ? [viewerId] : [...this.viewerLinks.keys()];
     if (ids.length === 0) return;
-    const micTrack = this.mic.audioTrack;
+    const micTrack = this.mic.outboundTrack;
     const cameraTrack = this.camera.videoTrack;
 
     for (const id of ids) {

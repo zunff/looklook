@@ -401,15 +401,15 @@ export function WatchApp() {
         </div>
       ) : null}
 
-      {/* 音量浮层 */}
+      {/* 音量浮层：上面是听到的，下面是我说话的 */}
       {volumeOpen ? (
         <div
           data-panel
-          className="absolute right-3 top-[calc(56px+var(--safe-top))] z-[26] flex w-[min(260px,calc(100%-24px))] items-center gap-2.5 rounded-md border border-border-2 bg-surface/96 p-3.5 shadow-float backdrop-blur-xl"
+          className="absolute right-3 top-[calc(56px+var(--safe-top))] z-[26] flex w-[min(280px,calc(100%-24px))] flex-col gap-3 rounded-md border border-border-2 bg-surface/96 p-3.5 shadow-float backdrop-blur-xl"
         >
           {volumeControllable || gainReady ? (
-            <>
-              <span className="shrink-0 text-[12px] text-muted">对方音量</span>
+            <div className="flex items-center gap-2.5">
+              <span className="w-[68px] shrink-0 whitespace-nowrap text-[12px] text-muted">对方音量</span>
               <Slider
                 value={[state.volume]}
                 min={0}
@@ -417,15 +417,28 @@ export function WatchApp() {
                 step={0.05}
                 onValueChange={([value]) => session.setVolume(value ?? 0)}
               />
-              <span className="w-10 shrink-0 text-right font-mono text-[12px] text-muted">
+              <span className="w-9 shrink-0 whitespace-nowrap text-right font-mono text-[12px] text-muted">
                 {Math.round(state.volume * 100)}%
               </span>
-            </>
+            </div>
           ) : (
-            <span className="text-[12.5px] text-muted-2">
+            <span className="text-[12.5px] leading-relaxed text-muted-2">
               这个浏览器不允许网页改音量，请用手机侧面的音量键。
             </span>
           )}
+          <div className="flex items-center gap-2.5 border-t border-border pt-3">
+            <span className="w-[68px] shrink-0 whitespace-nowrap text-[12px] text-muted">我的麦克风</span>
+            <Slider
+              value={[state.micGain]}
+              min={0}
+              max={2}
+              step={0.1}
+              onValueChange={([value]) => session.setMicGain(value ?? 1)}
+            />
+            <span className="w-9 shrink-0 whitespace-nowrap text-right font-mono text-[12px] text-muted">
+              {Math.round(state.micGain * 100)}%
+            </span>
+          </div>
         </div>
       ) : null}
 

@@ -68,6 +68,8 @@ export interface ViewerSnapshot {
   volume: number;
   chatUnread: number;
   voiceBlocked: boolean;
+  /** 麦克风发送增益，0–2 */
+  micGain: number;
 }
 
 function initial(): ViewerSnapshot {
@@ -104,6 +106,7 @@ function initial(): ViewerSnapshot {
     statsText: '等待连接',
     stableBuffer: false,
     volume: 1,
+    micGain: 1,
     chatUnread: 0,
     voiceBlocked: false,
   };
@@ -175,6 +178,7 @@ export class ViewerSession {
     await this.loadIceServers();
     const volume = Number(localStorage.getItem(VOLUME_KEY) ?? '1');
     this.patch({ volume: Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1 });
+    this.patch({ micGain: this.mic.gain });
 
     if (!this.roomId) {
       this.showOverlay({
@@ -457,7 +461,7 @@ export class ViewerSession {
 
   private resyncOutbound(): void {
     if (!this.snapshot.hostOnline) return;
-    const micTrack = this.mic.audioTrack;
+    const micTrack = this.mic.outboundTrack;
     if (micTrack) this.ensureLink('voice').sendTrack(micTrack, new MediaStream([micTrack]));
     const cameraTrack = this.camera.videoTrack;
     if (cameraTrack) this.ensureLink('camera').sendTrack(cameraTrack, new MediaStream([cameraTrack]));
@@ -643,6 +647,12 @@ export class ViewerSession {
     const volume = Math.min(1, Math.max(0, value));
     localStorage.setItem(VOLUME_KEY, String(volume));
     this.patch({ volume });
+  }
+
+  /** 调「我说话的响声」，持久化，下次进来还是这个值 */
+  setMicGain(value: number): void {
+    this.mic.setGain(value);
+    this.patch({ micGain: this.mic.gain });
   }
 
   markVoicePlayable(): void {

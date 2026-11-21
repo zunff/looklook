@@ -21,6 +21,8 @@ import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
 import { StatusPill } from '@/components/status-pill';
 import { isDocPipSupported, openDocPip } from '@/client/docpip';
+import { canControlElementVolume } from '@/client/media-capabilities';
+import { VolumeGain } from '@/client/volume-gain';
 import type { HostSession, HostSnapshot } from '@/session/host-session';
 import { Button } from '@/ui/button';
 import { Select } from '@/ui/input';
@@ -51,6 +53,11 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
   const [sendAsDanmaku, setSendAsDanmaku] = React.useState(true);
 
   const { idle, bump, setPinned } = useIdleTimer();
+
+  // iOS 上 <audio>.volume 写不动，只能走 Web Audio；桌面端照旧
+  const volumeControllable = React.useMemo(() => canControlElementVolume(), []);
+  const [gain] = React.useState(() => new VolumeGain(!volumeControllable));
+  const [gainReady, setGainReady] = React.useState(volumeControllable);
 
   // 观众发来的弹幕走这里飘
   React.useEffect(() => {
@@ -116,7 +123,8 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
   React.useEffect(() => {
     const audio = remoteAudioRef.current;
     if (audio) audio.volume = state.volume;
-  }, [state.volume]);
+    gain.setVolume(state.volume);
+  }, [gain, state.volume]);
 
   // 判定「画面在走但一直没声音」这类软问题
   React.useEffect(() => {
@@ -317,6 +325,15 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
           bump();
         }}
         onShowSettings={() => {
+          // 借这次点击把增益图拉起来，iOS 只认手势
+          if (!volumeControllable) {
+            void gain.ensure().then((ok: boolean) => {
+              if (!ok) return;
+              gain.route(remoteAudioRef.current);
+              gain.setVolume(session.getSnapshot().volume);
+              setGainReady(true);
+            });
+          }
           setShowSettings((v) => !v);
           setShowViewers(false);
           bump();
@@ -335,6 +352,7 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
         <SettingsPanel
           session={session}
           state={state}
+          volumeControllable={volumeControllable || gainReady}
           onClose={() => setShowSettings(false)}
         />
       ) : null}
@@ -676,10 +694,13 @@ function ViewersPanel({
 function SettingsPanel({
   session,
   state,
+  volumeControllable,
   onClose,
 }: {
   session: HostSession;
   state: HostSnapshot;
+  /** 对方语音这条链路到底能不能调（iOS 要看增益图有没有起来） */
+  volumeControllable: boolean;
   onClose: () => void;
 }) {
   return (
@@ -737,7 +758,7 @@ function SettingsPanel({
         <div className="flex items-center justify-between text-[12.5px] text-muted-2">
           <span>对方语音</span>
           <span className="font-mono text-[12.5px] text-muted">
-            {Math.round(state.volume * 100)}%
+            {volumeControllable ? `${Math.round(state.volume * 100)}%` : '请用手机音量键'}
           </span>
         </div>
         <Slider
@@ -745,8 +766,28 @@ function SettingsPanel({
           min={0}
           max={1}
           step={0.05}
+          disabled={!volumeControllable}
           onValueChange={([value]) => session.setVolume(value ?? 0)}
         />
+      </div>
+
+      <div className="mb-3 flex flex-col gap-2">
+        <div className="flex items-center justify-between text-[12.5px] text-muted-2">
+          <span>我的麦克风</span>
+          <span className="font-mono text-[12.5px] text-muted">
+            {Math.round(state.micGain * 100)}%
+          </span>
+        </div>
+        <Slider
+          value={[state.micGain]}
+          min={0}
+          max={2}
+          step={0.1}
+          onValueChange={([value]) => session.setMicGain(value ?? 1)}
+        />
+        <span className="text-[11.5px] leading-relaxed text-muted-2">
+          超过 100% 会放大你说话的声音，观众那边听得更清楚。下次进来还是这个值。
+        </span>
       </div>
 
       <div className="flex items-center gap-2.5 rounded-sm border border-border bg-surface-2 px-2.5 py-2">

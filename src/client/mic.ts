@@ -7,6 +7,8 @@
 
 import { AudioLevel } from './audio-level.js';
 
+const GAIN_KEY = 'looklook.micGain';
+
 const MIC_CONSTRAINTS: MediaStreamConstraints = {
   audio: {
     echoCancellation: true,
@@ -24,8 +26,103 @@ export class Mic {
   private level: AudioLevel | null = null;
   private mutedState = false;
 
+  /** 发送增益：经过 GainNode 处理，0–2（2 = 放大一倍） */
+  private ctx: AudioContext | null = null;
+  private gainNode: GainNode | null = null;
+  private processed: MediaStreamTrack | null = null;
+  private gainValue = 1;
+
+  constructor() {
+    try {
+      const saved = Number(localStorage.getItem(GAIN_KEY));
+      if (Number.isFinite(saved) && saved > 0) this.gainValue = Math.min(2, saved);
+    } catch {
+      /* 隐私模式读不到就用默认值 */
+    }
+  }
+
+  /** 原始麦克风轨道（电平表用） */
   get audioTrack(): MediaStreamTrack | null {
     return this.track;
+  }
+
+  /**
+   * 真正发给对端的轨道：优先用增益处理过的，处理失败就用原始轨道。
+   * 增益调的是「我发出去的声音」，改它不需要重新协商 SDP。
+   */
+  get outboundTrack(): MediaStreamTrack | null {
+    if (this.processed && this.processed.readyState === 'live') return this.processed;
+    return this.track;
+  }
+
+  get gain(): number {
+    return this.gainValue;
+  }
+
+  setGain(value: number): void {
+    const next = Math.min(2, Math.max(0, value));
+    this.gainValue = next;
+    try {
+      localStorage.setItem(GAIN_KEY, String(next));
+    } catch {
+      /* 存不下就算了 */
+    }
+    if (this.gainNode) {
+      this.gainNode.gain.value = next;
+      return;
+    }
+    // 之前因为音频上下文没起来没接上，借这次用户手势再试一次
+    if (this.stream) void this.applyGain(this.stream);
+  }
+
+  /**
+   * 把麦克风接进增益图。
+   * iOS 要求 AudioContext 由用户手势创建/恢复，所以必须 await 一下状态，
+   * 起不来就老老实实用原始轨道，绝不出现「接了图却没声音」。
+   */
+  private async applyGain(stream: MediaStream): Promise<void> {
+    this.teardownGain();
+    try {
+      const Ctor =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctor) return;
+      const ctx = new Ctor();
+      if (ctx.state !== 'running') await ctx.resume();
+      if (ctx.state !== 'running') {
+        void ctx.close().catch(() => {});
+        return;
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      gain.gain.value = this.gainValue;
+      const destination = ctx.createMediaStreamDestination();
+      source.connect(gain).connect(destination);
+      const processed = destination.stream.getAudioTracks()[0];
+      if (!processed) {
+        source.disconnect();
+        void ctx.close().catch(() => {});
+        return;
+      }
+      this.ctx = ctx;
+      this.gainNode = gain;
+      this.processed = processed;
+    } catch {
+      this.teardownGain();
+    }
+  }
+
+  private teardownGain(): void {
+    try {
+      this.gainNode?.disconnect();
+    } catch {
+      /* 忽略 */
+    }
+    this.processed = null;
+    this.gainNode = null;
+    const ctx = this.ctx;
+    this.ctx = null;
+    if (ctx) void ctx.close().catch(() => {});
   }
 
   get muted(): boolean {
@@ -55,8 +152,12 @@ export class Mic {
     this.level?.dispose();
     this.level = new AudioLevel(stream);
 
+    // 在开麦这次点击里建增益图（iOS 只认手势）
+    await this.applyGain(stream);
+
     track.addEventListener('ended', () => {
       this.track = null;
+      this.teardownGain();
     });
 
     return track;
@@ -78,5 +179,6 @@ export class Mic {
     this.track = null;
     this.level?.dispose();
     this.level = null;
+    this.teardownGain();
   }
 }
