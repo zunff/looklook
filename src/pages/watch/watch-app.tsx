@@ -14,12 +14,12 @@ import {
   X,
 } from 'lucide-react';
 import * as React from 'react';
+import { CameraPip } from '@/components/camera-pip';
 import { ChatPanel } from '@/components/chat/chat-panel';
 import { DanmakuLayer } from '@/components/danmaku-layer';
 import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
 import { StatusPill } from '@/components/status-pill';
-import { makeDraggable, makeResizable } from '@/client/draggable';
 import { composerPlacement } from '@/client/message-composer';
 import { parseRoomId } from '@/shared/protocol';
 import { ViewerSession } from '@/session/viewer-session';
@@ -39,8 +39,6 @@ export function WatchApp() {
 
   const videoRef = React.useRef<HTMLVideoElement>(null);
   const audioRef = React.useRef<HTMLAudioElement>(null);
-  const pipLocalRef = React.useRef<HTMLVideoElement>(null);
-  const pipRemoteRef = React.useRef<HTMLVideoElement>(null);
   const danmakuRef = React.useRef<DanmakuHandle>(null);
 
   const [danmakuOn, setDanmakuOn] = React.useState(true);
@@ -48,7 +46,7 @@ export function WatchApp() {
   const [statsOpen, setStatsOpen] = React.useState(false);
   const [volumeOpen, setVolumeOpen] = React.useState(false);
   const [composerOpen, setComposerOpen] = React.useState(false);
-  const [showRemotePip, setShowRemotePip] = React.useState(true);
+  const [pipHidden, setPipHidden] = React.useState(false);
   const [immersive, setImmersive] = React.useState(false);
   const [landscape, setLandscape] = React.useState(false);
   const { idle, bump, hideNow, setPinned } = useIdleTimer(3200);
@@ -117,26 +115,6 @@ export function WatchApp() {
       .catch(() => session.markVoiceBlocked());
   }, [session, state.remoteVoiceReady]);
 
-  React.useEffect(() => {
-    const video = pipLocalRef.current;
-    if (video) video.srcObject = session.localCameraStream;
-  }, [session, state.cameraOpen]);
-
-  React.useEffect(() => {
-    const video = pipRemoteRef.current;
-    if (video) video.srcObject = showRemotePip ? session.remoteCameraStream : null;
-  }, [session, state.remoteCameraOn, showRemotePip]);
-
-  // ---- 画中画拖拽 ----
-  const localSlotRef = React.useRef<HTMLDivElement>(null);
-  const remoteSlotRef = React.useRef<HTMLDivElement>(null);
-  React.useEffect(() => {
-    if (remoteSlotRef.current) {
-      makeDraggable(remoteSlotRef.current);
-      makeResizable(remoteSlotRef.current, { storageKey: 'looklook.pipSize.remote' });
-    }
-    if (localSlotRef.current) makeResizable(localSlotRef.current, { storageKey: 'looklook.pipSize.local' });
-  }, []);
 
   // ---- 全屏 / 横屏 ----
   React.useEffect(() => {
@@ -192,6 +170,11 @@ export function WatchApp() {
   };
 
   const busyPanels = chatOpen || statsOpen || volumeOpen || composerOpen;
+
+  // 摄像头关了就是 null，小窗不再留空框
+  const remotePipStream = state.remoteCameraMuted ? null : session.remoteCameraStream;
+  const localPipStream = state.cameraEnabled ? session.localCameraStream : null;
+  const pipAvailable = !!(remotePipStream || localPipStream);
 
   // ---- 手机手势：左半边上下滑调亮度，右半边调音量 ----
   const [brightness, setBrightness] = React.useState(1);
@@ -297,54 +280,14 @@ export function WatchApp() {
       </div>
       <audio ref={audioRef} autoPlay className="pointer-events-none absolute size-px opacity-0" />
 
-      {/* 画中画：对方 / 自己 */}
-      <div className="pointer-events-none absolute inset-0 z-[5]">
-        {state.remoteCameraOn && showRemotePip ? (
-          <div
-            ref={remoteSlotRef}
-            className="pip-slot pointer-events-auto absolute bottom-[calc(90px+var(--safe-bottom))] left-3 w-[22%] min-w-[92px] max-w-[200px] touch-none overflow-hidden rounded-md border border-white/15 bg-[#0a0a0d] shadow-lift"
-          >
-            <video ref={pipRemoteRef} autoPlay playsInline className="size-full object-cover" />
-            {state.remoteCameraMuted ? (
-              <span className="absolute inset-0 grid place-items-center bg-[#0f0f12] text-[11px] text-muted-2">
-                摄像头已关
-              </span>
-            ) : null}
-            <div className="absolute right-1 top-1 flex gap-1">
-              <button
-                type="button"
-                title="隐藏"
-                onClick={() => setShowRemotePip(false)}
-                className="grid size-6 place-items-center rounded-xs bg-black/70 text-ink"
-              >
-                <X className="size-3.5" />
-              </button>
-            </div>
-            <span className="pip-resize absolute bottom-0 right-0 size-5" />
-          </div>
-        ) : null}
-
-        {state.cameraOpen ? (
-          <div
-            ref={localSlotRef}
-            className="pip-slot pointer-events-auto absolute bottom-[calc(90px+var(--safe-bottom))] right-3 w-[22%] min-w-[92px] max-w-[200px] touch-none overflow-hidden rounded-md border border-white/15 bg-[#0a0a0d] shadow-lift"
-          >
-            <video
-              ref={pipLocalRef}
-              autoPlay
-              playsInline
-              muted
-              className={cn('size-full -scale-x-100 object-cover', !state.cameraEnabled && 'invisible')}
-            />
-            {!state.cameraEnabled ? (
-              <span className="absolute inset-0 grid place-items-center bg-[#0f0f12] text-[11px] text-muted-2">
-                摄像头已关
-              </span>
-            ) : null}
-            <span className="pip-resize absolute bottom-0 right-0 size-5" />
-          </div>
-        ) : null}
-      </div>
+      <CameraPip
+        className="bottom-[calc(90px+var(--safe-bottom))] left-3 z-[5] w-[22%] min-w-[92px] max-w-[200px]"
+        remote={remotePipStream}
+        local={localPipStream}
+        hidden={pipHidden}
+        onHiddenChange={setPipHidden}
+        storageKey="looklook.pipSize.viewer"
+      />
 
       {/* 顶部状态 */}
       <div
@@ -354,13 +297,13 @@ export function WatchApp() {
           idle && 'opacity-0',
         )}
       >
-        {state.remoteCameraOn && !showRemotePip ? (
+        {pipAvailable && pipHidden ? (
           <Button
             variant="player"
             size="player-icon"
             className="pointer-events-auto"
-            onClick={() => setShowRemotePip(true)}
-            title="显示对方摄像头"
+            onClick={() => setPipHidden(false)}
+            title="显示摄像头小窗"
           >
             <Video />
           </Button>

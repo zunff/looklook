@@ -5,7 +5,6 @@ import {
   Mic,
   MicOff,
   Minimize2,
-  MonitorPlay,
   Pause,
   Play,
   SlidersHorizontal,
@@ -16,11 +15,11 @@ import {
 } from 'lucide-react';
 import * as React from 'react';
 import { ChatPanel } from '@/components/chat/chat-panel';
+import { CameraPip } from '@/components/camera-pip';
 import { DanmakuLayer } from '@/components/danmaku-layer';
 import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
 import { StatusPill } from '@/components/status-pill';
-import { makeDraggable, makeResizable } from '@/client/draggable';
 import { isDocPipSupported, openDocPip } from '@/client/docpip';
 import type { HostSession, HostSnapshot } from '@/session/host-session';
 import { Button } from '@/ui/button';
@@ -41,15 +40,13 @@ interface StageProps {
 export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) {
   const stageRef = React.useRef<HTMLElement>(null);
   const localVideoRef = React.useRef<HTMLVideoElement>(null);
-  const pipLocalRef = React.useRef<HTMLVideoElement>(null);
-  const pipRemoteRef = React.useRef<HTMLVideoElement>(null);
   const remoteAudioRef = React.useRef<HTMLAudioElement>(null);
   const danmakuRef = React.useRef<DanmakuHandle>(null);
 
   const [immersive, setImmersive] = React.useState(false);
   const [showSettings, setShowSettings] = React.useState(false);
   const [showViewers, setShowViewers] = React.useState(false);
-  const [showRemotePip, setShowRemotePip] = React.useState(true);
+  const [pipHidden, setPipHidden] = React.useState(false);
   const [danmakuOn, setDanmakuOn] = React.useState(true);
   const [sendAsDanmaku, setSendAsDanmaku] = React.useState(true);
 
@@ -104,24 +101,6 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
   }, [session, state.capturing]);
 
   React.useEffect(() => {
-    const video = pipLocalRef.current;
-    if (!video) return;
-    video.srcObject = session.cameraStream;
-    void video.play().catch(() => {});
-  }, [session, state.cameraOpen]);
-
-  React.useEffect(() => {
-    const video = pipRemoteRef.current;
-    if (!video) return;
-    if (!state.remoteCameraOn || !showRemotePip) {
-      video.srcObject = null;
-      return;
-    }
-    video.srcObject = session.remoteCameraStream;
-    void video.play().catch(() => {});
-  }, [session, state.remoteCameraOn, showRemotePip]);
-
-  React.useEffect(() => {
     const audio = remoteAudioRef.current;
     if (!audio) return;
     if (!state.remoteVoiceReady) {
@@ -150,19 +129,6 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
   }, [session, state.capturing]);
-
-  // ---- 画中画窗：可拖、可缩放 ----
-  const localSlotRef = React.useRef<HTMLDivElement>(null);
-  const remoteSlotRef = React.useRef<HTMLDivElement>(null);
-  React.useEffect(() => {
-    const remote = remoteSlotRef.current;
-    const local = localSlotRef.current;
-    if (remote) {
-      makeDraggable(remote);
-      makeResizable(remote, { storageKey: 'looklook.pipSize.remote' });
-    }
-    if (local) makeResizable(local, { storageKey: 'looklook.pipSize.local' });
-  }, []);
 
   // ---- 沉浸模式 ----
   React.useEffect(() => {
@@ -225,7 +191,10 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
     return () => document.removeEventListener('keydown', onKey);
   }, [chatOpen, immersive, onChatOpen, session, showSettings, showViewers, toggleImmersive]);
 
-  const remoteCameraVisible = state.remoteCameraOn && showRemotePip;
+  // 摄像头关了就是 null，小窗整个不渲染（不再留「摄像头已关」的空框）
+  const remotePipStream = state.remoteCameraMuted ? null : session.remoteCameraStream;
+  const localPipStream = state.cameraEnabled ? session.cameraStream : null;
+  const pipAvailable = !!(remotePipStream || localPipStream);
 
   return (
     <section
@@ -269,62 +238,23 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
           <DanmakuLayer ref={danmakuRef} enabled={danmakuOn} />
         </div>
 
-        {state.cameraOpen || remoteCameraVisible ? (
-          <div className="pointer-events-none absolute inset-0 z-[5]">
-            <div
-              ref={remoteSlotRef}
-              className={cn(
-                'pip-slot absolute bottom-[60px] left-3 w-[22%] min-w-[92px] max-w-[200px] touch-none overflow-hidden rounded-md border border-white/15 bg-[#0a0a0d] shadow-lift',
-                !remoteCameraVisible && 'hidden',
-              )}
-            >
-              <video ref={pipRemoteRef} autoPlay playsInline className="size-full object-cover" />
-              {state.remoteCameraMuted ? <CameraOffMask /> : null}
-              <div className="absolute right-1 top-1 flex gap-1 opacity-0 transition-opacity hover:opacity-100 [.pip-slot:hover_&]:opacity-100">
-                {isDocPipSupported() ? (
-                  <button
-                    type="button"
-                    title="浮窗：切到别的标签页也不会消失"
-                    onClick={() => {
-                      void openDocPip(pipRemoteRef.current!, { title: '对方摄像头' }).then((opened) => {
-                        if (!opened) toast('这个浏览器不支持独立窗口，请用桌面版 Chrome');
-                      });
-                    }}
-                    className="grid size-[26px] place-items-center rounded-xs bg-black/70 text-ink backdrop-blur-sm"
-                  >
-                    <MonitorPlay className="size-3.5" />
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  title="隐藏摄像头小窗"
-                  onClick={() => setShowRemotePip(false)}
-                  className="grid size-[26px] place-items-center rounded-xs bg-black/70 text-ink backdrop-blur-sm"
-                >
-                  <X className="size-3.5" />
-                </button>
-              </div>
-              <span className="pip-resize absolute bottom-0 right-0 size-5" />
-            </div>
-
-            {state.cameraOpen ? (
-              <div
-                ref={localSlotRef}
-                className="pip-slot absolute bottom-[60px] right-3 w-[22%] min-w-[92px] max-w-[200px] touch-none overflow-hidden rounded-md border border-white/15 bg-[#0a0a0d] shadow-lift"
-              >
-                <video
-                  ref={pipLocalRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className={cn('size-full -scale-x-100 object-cover', !state.cameraEnabled && 'invisible')}
-                />
-                {!state.cameraEnabled ? <CameraOffMask /> : null}
-                <span className="pip-resize absolute bottom-0 right-0 size-5" />
-              </div>
-            ) : null}
-          </div>
-        ) : null}
+        <CameraPip
+          className="bottom-[60px] left-3 w-[22%] min-w-[92px] max-w-[200px]"
+          remote={remotePipStream}
+          local={localPipStream}
+          hidden={pipHidden}
+          onHiddenChange={setPipHidden}
+          storageKey="looklook.pipSize.host"
+          {...(isDocPipSupported()
+            ? {
+                onPopOut: (video: HTMLVideoElement) => {
+                  void openDocPip(video, { title: '对方摄像头' }).then((opened) => {
+                    if (!opened) toast('这个浏览器不支持独立窗口，请用桌面版 Chrome');
+                  });
+                },
+              }
+            : {})}
+        />
 
         {/* 顶部状态条：和底部控制条一起自动隐藏 */}
         <div
@@ -391,8 +321,8 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
           setShowViewers(false);
           bump();
         }}
-        showRemotePipButton={!!session.remoteCameraStream && !showRemotePip}
-        onShowRemotePip={() => setShowRemotePip(true)}
+        showPipButton={pipAvailable && pipHidden}
+        onShowPip={() => setPipHidden(false)}
         danmakuOn={danmakuOn}
         onDanmakuChange={setDanmakuOn}
       />
@@ -411,14 +341,6 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
 
       <audio ref={remoteAudioRef} autoPlay className="pointer-events-none absolute size-px opacity-0" />
     </section>
-  );
-}
-
-function CameraOffMask() {
-  return (
-    <span className="absolute inset-0 grid place-items-center bg-[#0f0f12] text-[11px] text-muted-2">
-      摄像头已关
-    </span>
   );
 }
 
@@ -523,8 +445,8 @@ function PlayerBar({
   onToggleImmersive,
   onShowViewers,
   onShowSettings,
-  showRemotePipButton,
-  onShowRemotePip,
+  showPipButton,
+  onShowPip,
   danmakuOn,
   onDanmakuChange,
 }: {
@@ -537,8 +459,8 @@ function PlayerBar({
   onToggleImmersive: () => void;
   onShowViewers: () => void;
   onShowSettings: () => void;
-  showRemotePipButton: boolean;
-  onShowRemotePip: () => void;
+  showPipButton: boolean;
+  onShowPip: () => void;
   danmakuOn: boolean;
   onDanmakuChange: (next: boolean) => void;
 }) {
@@ -625,8 +547,8 @@ function PlayerBar({
         {state.cameraOpen && state.cameraEnabled ? <Video /> : <VideoOff />}
       </Button>
 
-      {showRemotePipButton ? (
-        <Button variant="player" size="player-icon" onClick={onShowRemotePip} title="显示对方摄像头">
+      {showPipButton ? (
+        <Button variant="player" size="player-icon" onClick={onShowPip} title="显示摄像头小窗">
           <Eye />
         </Button>
       ) : null}

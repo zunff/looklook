@@ -189,6 +189,38 @@
   pointer-events: none;
 }
 
+/* ---------------- 摄像头小窗 ---------------- */
+
+/* 缩放手柄是 draggable.ts 动态插进去的，只能写成普通 CSS */
+.pip-slot { cursor: grab; }
+.pip-slot.is-dragging { cursor: grabbing; }
+.pip-slot.is-resizing { cursor: nwse-resize; }
+
+.pip-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 22px;
+  height: 22px;
+  cursor: nwse-resize;
+  touch-action: none;
+  z-index: 2;
+}
+.pip-resize::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 9px;
+  height: 9px;
+  border-right: 2px solid rgb(255 255 255 / 0.8);
+  border-bottom: 2px solid rgb(255 255 255 / 0.8);
+  border-radius: 0 0 3px 0;
+}
+@media (pointer: coarse) {
+  .pip-resize { width: 30px; height: 30px; }
+}
+
 /* ---------------- 页面骨架 ---------------- */
 
 html,
