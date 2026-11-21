@@ -20,6 +20,7 @@ import { DanmakuLayer } from '@/components/danmaku-layer';
 import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
 import { StatusPill } from '@/components/status-pill';
+import { canControlElementVolume } from '@/client/media-capabilities';
 import { composerPlacement } from '@/client/message-composer';
 import { parseRoomId } from '@/shared/protocol';
 import { ViewerSession } from '@/session/viewer-session';
@@ -171,6 +172,9 @@ export function WatchApp() {
 
   const busyPanels = chatOpen || statsOpen || volumeOpen || composerOpen;
 
+  // iOS 上媒体元素音量只读，手势改了也没用，只能如实提示
+  const volumeControllable = React.useMemo(() => canControlElementVolume(), []);
+
   // 摄像头关了就是 null，小窗不再留空框
   const remotePipStream = state.remoteCameraMuted ? null : session.remoteCameraStream;
   const localPipStream = state.cameraEnabled ? session.localCameraStream : null;
@@ -178,7 +182,7 @@ export function WatchApp() {
 
   // ---- 手机手势：左半边上下滑调亮度，右半边调音量 ----
   const [brightness, setBrightness] = React.useState(1);
-  const [hud, setHud] = React.useState<{ kind: 'brightness' | 'volume'; value: number } | null>(null);
+  const [hud, setHud] = React.useState<{ kind: 'brightness' | 'volume' | 'system'; value: number } | null>(null);
   const hudTimer = React.useRef(0);
   const gesture = React.useRef<{
     side: 'left' | 'right';
@@ -190,7 +194,7 @@ export function WatchApp() {
   // 滑动结束后紧跟的 click 不能再去切换控制条
   const suppressTap = React.useRef(0);
 
-  const showHud = React.useCallback((kind: 'brightness' | 'volume', value: number) => {
+  const showHud = React.useCallback((kind: 'brightness' | 'volume' | 'system', value: number) => {
     setHud({ kind, value });
     window.clearTimeout(hudTimer.current);
     hudTimer.current = window.setTimeout(() => setHud(null), 900);
@@ -231,10 +235,13 @@ export function WatchApp() {
       const value = Math.min(1, Math.max(0.2, next));
       setBrightness(value);
       showHud('brightness', value);
-    } else {
+    } else if (volumeControllable) {
       const value = Math.min(1, Math.max(0, next));
       session.setVolume(value);
       showHud('volume', value);
+    } else {
+      // iOS：网页改不了媒体音量，别假装调了
+      showHud('system', 0);
     }
   };
 
@@ -374,7 +381,11 @@ export function WatchApp() {
       {/* 手势 HUD：滑动时告诉你在调什么 */}
       {hud ? (
         <div className="pointer-events-none absolute left-1/2 top-1/2 z-[28] -translate-x-1/2 -translate-y-1/2 rounded-pill border border-white/12 bg-black/72 px-4 py-2 text-[13px] text-ink backdrop-blur-md">
-          {hud.kind === 'brightness' ? '亮度' : '音量'} {Math.round(hud.value * 100)}%
+          {hud.kind === 'brightness'
+            ? `亮度 ${Math.round(hud.value * 100)}%`
+            : hud.kind === 'volume'
+              ? `音量 ${Math.round(hud.value * 100)}%`
+              : '音量请用手机侧面的音量键'}
         </div>
       ) : null}
 
@@ -384,17 +395,25 @@ export function WatchApp() {
           data-panel
           className="absolute right-3 top-[calc(56px+var(--safe-top))] z-[26] flex w-[min(260px,calc(100%-24px))] items-center gap-2.5 rounded-md border border-border-2 bg-surface/96 p-3.5 shadow-float backdrop-blur-xl"
         >
-          <span className="shrink-0 text-[12px] text-muted">对方音量</span>
-          <Slider
-            value={[state.volume]}
-            min={0}
-            max={1}
-            step={0.05}
-            onValueChange={([value]) => session.setVolume(value ?? 0)}
-          />
-          <span className="w-10 shrink-0 text-right font-mono text-[12px] text-muted">
-            {Math.round(state.volume * 100)}%
-          </span>
+          {volumeControllable ? (
+            <>
+              <span className="shrink-0 text-[12px] text-muted">对方音量</span>
+              <Slider
+                value={[state.volume]}
+                min={0}
+                max={1}
+                step={0.05}
+                onValueChange={([value]) => session.setVolume(value ?? 0)}
+              />
+              <span className="w-10 shrink-0 text-right font-mono text-[12px] text-muted">
+                {Math.round(state.volume * 100)}%
+              </span>
+            </>
+          ) : (
+            <span className="text-[12.5px] text-muted-2">
+              这个浏览器不允许网页改音量，请用手机侧面的音量键。
+            </span>
+          )}
         </div>
       ) : null}
 
