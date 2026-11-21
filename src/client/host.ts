@@ -8,7 +8,7 @@ import { makeDraggable, makeResizable } from './draggable.js';
 import { describeSilence, detectCaptureCapability, diagnoseCapture } from './capture-audio.js';
 import type { CaptureProblem } from './capture-audio.js';
 import { Mic } from './mic.js';
-import { PeerLink } from './rtc.js';
+import { PeerLink, mediaBitrateForViewers } from './rtc.js';
 import type { PeerStats } from './rtc.js';
 import { Signaling } from './signaling.js';
 import { must, setPill, toast, formatBitrate, canCaptureMic } from './ui.js';
@@ -18,6 +18,9 @@ import { MAX_VIEWERS_PER_ROOM } from '../shared/protocol.js';
 const STORAGE_KEY = 'looklook.host';
 
 const els = {
+  stage: must('#host-stage'),
+  fullscreen: must<HTMLButtonElement>('#host-fullscreen'),
+  chatClose: must<HTMLButtonElement>('#host-chat-close'),
   createRoom: must<HTMLButtonElement>('#create-room'),
   roomCode: must('#room-code'),
   shareBox: must('#share-box'),
@@ -233,8 +236,8 @@ const allowAnySurface = new URLSearchParams(location.search).get('capture') === 
 
 const VIDEO_CONSTRAINTS: MediaTrackConstraints & { displaySurface?: string } = {
   frameRate: { ideal: 30, max: 30 },
-  width: { ideal: 1920 },
-  height: { ideal: 1080 },
+  width: { ideal: 1920, max: 1920 },
+  height: { ideal: 1080, max: 1080 },
   // 让选择器默认停在「Chrome 标签页」这一栏（只是预选，不限制可选范围）
   displaySurface: 'browser',
 };
@@ -351,8 +354,9 @@ function newLink(channel: Channel, viewerId: string): PeerLink {
     // 观众侧是 polite，房主侧不是 —— 冲突时总让步给观众，避免两边互相回滚
     polite: false,
     // 摄像头是画中画小窗，别让它抢走屏幕共享的码率
-    videoBitrate: isCamera ? 1_200_000 : 8_000_000,
+    videoBitrate: isCamera ? 1_200_000 : mediaBitrateForViewers(state.viewers.length),
     videoFramerate: isCamera ? 24 : 30,
+    degradationPreference: isCamera ? 'balanced' : 'maintain-resolution',
     // 每条连接只对应一个观众，SDP/ICE 必须带 to，绝不能广播
     send: (msg) => sendTo(viewerId, msg),
     onState: (s) => {
@@ -862,6 +866,7 @@ function syncViewerLinks(): void {
     }
   }
 
+  for (const links of state.viewerLinks.values()) links.media?.setVideoBitrate(mediaBitrateForViewers(state.viewers.length));
   setPeerOnline(state.viewers.length > 0);
 }
 
@@ -1002,6 +1007,35 @@ function setPeerOnline(online: boolean): void {
   }
 }
 
+// ---------------------------------------------------------------- 舞台和编辑层
+
+function updateHostViewport(): void {
+  const v = window.visualViewport;
+  els.stage.style.setProperty('--composer-left', `${v?.offsetLeft ?? 0}px`);
+  els.stage.style.setProperty('--composer-width', `${v?.width ?? window.innerWidth}px`);
+  els.stage.style.setProperty('--composer-height', `${v?.height ?? window.innerHeight}px`);
+  els.stage.style.setProperty('--keyboard-height', `${Math.max(0, window.innerHeight - (v?.height ?? window.innerHeight) - (v?.offsetTop ?? 0))}px`);
+}
+
+function setHostExpanded(expanded: boolean): void {
+  document.body.classList.toggle('host-expanded', expanded);
+  els.fullscreen.textContent = expanded ? '⛶ 退出放大' : '⛶ 放大画面';
+  els.fullscreen.setAttribute('aria-pressed', String(expanded));
+  updateHostViewport();
+  window.dispatchEvent(new Event('stagechange'));
+}
+
+async function toggleHostFullscreen(): Promise<void> {
+  if (document.fullscreenElement === els.stage) { await document.exitFullscreen(); return; }
+  if (document.body.classList.contains('host-expanded')) { setHostExpanded(false); return; }
+  setHostExpanded(true);
+  // iPhone 不支持容器全屏时保留网页放大，绝不切到原生视频播放器。
+  try {
+    if (els.stage.requestFullscreen) await els.stage.requestFullscreen();
+    else toast('已放大网页画面，保留聊天和互动');
+  } catch { toast('使用网页放大模式，保留聊天和互动'); }
+}
+
 // ---------------------------------------------------------------- 启动
 
 async function loadIceServers(): Promise<void> {
@@ -1064,9 +1098,27 @@ async function init(): Promise<void> {
   els.pipFloat.addEventListener('click', () => void popOutRemote());
   if (!isDocPipSupported()) els.pipFloat.classList.add('hidden');
 
+  els.fullscreen.addEventListener('click', () => void toggleHostFullscreen());
   document.addEventListener('fullscreenchange', () => {
     document.body.classList.toggle('is-fullscreen', !!document.fullscreenElement);
+    setHostExpanded(document.fullscreenElement === els.stage);
   });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !document.fullscreenElement) setHostExpanded(false);
+  });
+  els.chatInput.addEventListener('focus', () => {
+    document.body.classList.add('host-composing');
+    updateHostViewport();
+  });
+  els.chatClose.addEventListener('click', () => {
+    document.body.classList.remove('host-composing');
+    els.emojiPanel.classList.add('hidden');
+    els.chatInput.blur();
+  });
+  window.visualViewport?.addEventListener('resize', updateHostViewport);
+  window.visualViewport?.addEventListener('scroll', updateHostViewport);
+  window.addEventListener('resize', updateHostViewport);
+  updateHostViewport();
   els.audioWarningFix.addEventListener('click', () => void startCapture());
   renderMicButton();
   renderCameraButton();

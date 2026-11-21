@@ -7,6 +7,8 @@ import { isDocPipSupported, openDocPip } from './docpip.js';
 import { makeDraggable, makeResizable } from './draggable.js';
 import { Mic } from './mic.js';
 import { PeerLink } from './rtc.js';
+import { setReceiverBuffer } from './playback-buffer.js';
+import { setIcon } from './player-icons.js';
 import type { PeerStats } from './rtc.js';
 import { Signaling } from './signaling.js';
 import { must, setPill, toast, formatBitrate, canCaptureMic } from './ui.js';
@@ -14,6 +16,7 @@ import type { AnyMessage, Channel, IceServerConfig, SignalMessage } from '../sha
 import { MAX_VIEWERS_PER_ROOM, parseRoomId } from '../shared/protocol.js';
 
 const els = {
+  shell: must('#watch-shell'),
   stage: must("#watch-stage"),
   quickSend: must<HTMLButtonElement>("#quick-send"),
   sendDanmaku: must<HTMLInputElement>("#send-danmaku"),
@@ -49,6 +52,8 @@ const els = {
   pipRemoteClose: must<HTMLButtonElement>('#pip-remote-close'),
   pipToggle: must<HTMLButtonElement>('#pip-toggle'),
   pbPlay: must<HTMLButtonElement>('#pb-play'),
+  pbBuffer: must<HTMLButtonElement>('#pb-buffer'),
+  pbLive: must<HTMLButtonElement>('#pb-live'),
   pbDanmaku: must<HTMLInputElement>('#pb-danmaku'),
   pbStatus: must('#pb-status'),
   pbLandscape: must<HTMLButtonElement>('#pb-landscape'),
@@ -257,7 +262,59 @@ function closeLink(channel: Channel): void {
   }
 }
 
+let playbackBufferMs = 0;
+let receiverBufferTouched = false;
+
+/** 同时设置共享视频和原声，不改实时通话/摄像头。返回是否全部支持。 */
+function applyPlaybackBuffer(): boolean {
+  const receivers = state.mediaLink?.pc.getReceivers().filter(
+    (receiver) => receiver.track.readyState === 'live',
+  ) ?? [];
+  if (!playbackBufferMs && !receiverBufferTouched) {
+    els.pbBuffer.textContent = '实时';
+    els.pbBuffer.setAttribute('aria-pressed', 'false');
+    els.pbBuffer.title = '浏览器默认实时播放；点击尝试1秒稳定缓冲';
+    return true;
+  }
+  const supported = receivers.map((receiver) => setReceiverBuffer(receiver, playbackBufferMs));
+  if (supported.some(Boolean)) receiverBufferTouched = true;
+  const allSupported = supported.length > 0 && supported.every(Boolean);
+  if (!allSupported && playbackBufferMs) {
+    for (const receiver of receivers) setReceiverBuffer(receiver, 0);
+    playbackBufferMs = 0;
+  }
+  els.pbBuffer.textContent = playbackBufferMs ? '稳定' : '实时';
+  els.pbBuffer.setAttribute('aria-pressed', String(allSupported && playbackBufferMs > 0));
+  els.pbBuffer.title = allSupported
+    ? (playbackBufferMs ? '平稳模式：缓冲目标约 1 秒，点击切换实时' : '实时模式：点击启用约 1 秒缓冲目标')
+    : '当前浏览器尚未支持全部媒体的缓冲设置，使用浏览器自动缓冲';
+  return allSupported;
+}
+
+async function catchUpToLive(): Promise<void> {
+  if (!state.mediaLink || !(els.video.srcObject instanceof MediaStream)) {
+    toast('收到房主画面后才能同步');
+    return;
+  }
+  playbackBufferMs = 0;
+  const supported = applyPlaybackBuffer();
+  // MediaStream 不可 seek；重新挂载播放源以尝试释放播放器积累的延迟。
+  const stream = els.video.srcObject;
+  els.video.srcObject = null;
+  els.video.srcObject = stream;
+  try {
+    await els.video.play();
+    toast(supported ? '已切换实时模式，正在追赶最新画面' : '已重新播放；浏览器不支持主动降低接收缓冲');
+  } catch {
+    showOverlay('点击开始播放', '同步后需要点击恢复播放', {
+      showCode: false,
+      button: { label: '播放', action: 'play' },
+    });
+  }
+}
+
 async function attachMedia(stream: MediaStream): Promise<void> {
+  applyPlaybackBuffer();
   els.video.srcObject = stream;
   els.floatBar.classList.remove('hidden');
   try {
@@ -306,13 +363,13 @@ function renderMicButton(): void {
   const open = state.mic.isOpen;
   const muted = state.mic.muted;
   if (!open) {
-    els.micBtn.textContent = '🎤';
+    setIcon(els.micBtn, 'micOff', '开启麦克风');
     els.micBtn.classList.remove('on');
   } else if (muted) {
-    els.micBtn.textContent = '🔇';
+    setIcon(els.micBtn, 'micOff', '麦克风已静音，点击取消静音');
     els.micBtn.classList.add('on');
   } else {
-    els.micBtn.textContent = '🎙';
+    setIcon(els.micBtn, 'mic', '麦克风已开启，点击静音');
     els.micBtn.classList.add('on');
   }
 }
@@ -354,14 +411,14 @@ async function toggleCamera(): Promise<void> {
 
 function renderCameraButton(): void {
   if (!state.camera.isOpen) {
-    els.cameraBtn.textContent = '📷';
+    setIcon(els.cameraBtn, 'cameraOff', '开启摄像头');
     els.cameraBtn.classList.remove('on');
     slotOf(els.pipLocal)?.classList.add('hidden');
     syncPipLayer();
     return;
   }
   slotOf(els.pipLocal)?.classList.toggle('is-off', !state.camera.enabled);
-  els.cameraBtn.textContent = state.camera.enabled ? '📷' : '🚫';
+  setIcon(els.cameraBtn, state.camera.enabled ? 'camera' : 'cameraOff', state.camera.enabled ? '关闭摄像头' : '开启摄像头');
   els.cameraBtn.classList.toggle('on', state.camera.enabled);
 }
 
@@ -425,7 +482,9 @@ function setStat(text: string, kind: '' | 'ok' | 'warn' | 'bad' = ''): void {
 }
 
 function renderStats(stats: PeerStats): void {
-  const parts = ['已连接'];
+  const parts = [playbackBufferMs ? '稳定' : '实时'];
+  if (stats.width && stats.height) parts.push(`${stats.width}×${stats.height}`);
+  if (stats.fps !== undefined) parts.push(`${Math.round(stats.fps)}fps`);
   let kind: '' | 'ok' | 'warn' = 'ok';
   if (stats.inBitrateBps !== undefined) parts.push(formatBitrate(stats.inBitrateBps));
   if (stats.lossPct !== undefined && stats.lossPct > 1) {
@@ -585,25 +644,33 @@ function handleMessage(msg: AnyMessage): void {
 let landscapeRequested = false;
 function updateViewport(): void {
   const v = window.visualViewport;
-  document.body.classList.toggle('forced-landscape', landscapeRequested && window.innerHeight > window.innerWidth && !document.body.classList.contains('composing'));
-  els.stage.style.setProperty('--view-width', `${v?.width ?? window.innerWidth}px`);
-  els.stage.style.setProperty('--view-height', `${v?.height ?? window.innerHeight}px`);
-  els.stage.style.setProperty('--view-top', `${v?.offsetTop ?? 0}px`);
+  const composing = document.body.classList.contains('composing');
+  // 编辑时保留舞台几何；键盘只影响舞台之外的固定聊天层。
+  if (!composing) {
+    document.body.classList.toggle('forced-landscape', landscapeRequested && window.innerHeight > window.innerWidth);
+    els.stage.style.setProperty('--view-width', `${v?.width ?? window.innerWidth}px`);
+    els.stage.style.setProperty('--view-height', `${v?.height ?? window.innerHeight}px`);
+    els.stage.style.setProperty('--view-top', `${v?.offsetTop ?? 0}px`);
+    window.dispatchEvent(new Event('stagechange'));
+  }
+  els.shell.style.setProperty('--composer-left', `${v?.offsetLeft ?? 0}px`);
+  els.shell.style.setProperty('--composer-width', `${v?.width ?? window.innerWidth}px`);
+  els.shell.style.setProperty('--composer-height', `${v?.height ?? window.innerHeight}px`);
+  els.shell.style.setProperty('--keyboard-height', `${Math.max(0, window.innerHeight - (v?.height ?? window.innerHeight) - (v?.offsetTop ?? 0))}px`);
   els.pbLandscape.setAttribute('aria-pressed', String(landscapeRequested));
-  window.dispatchEvent(new Event('stagechange'));
 }
 async function toggleFullscreen(): Promise<void> {
   if (document.fullscreenElement) { await document.exitFullscreen(); return; }
   if (document.body.classList.contains('immersive')) { document.body.classList.remove('immersive'); return; }
   document.body.classList.add('immersive');
-  try { if (els.stage.requestFullscreen) await els.stage.requestFullscreen(); else toast('网页沉浸模式：Safari 地址栏由系统控制'); }
+  try { if (els.shell.requestFullscreen) await els.shell.requestFullscreen(); else toast('网页沉浸模式：Safari 地址栏由系统控制'); }
   catch { toast('使用网页沉浸模式，保留弹幕和互动'); }
 }
 async function enterLandscape(): Promise<void> {
   landscapeRequested = !landscapeRequested; updateViewport();
   if (!landscapeRequested) { screen.orientation?.unlock?.(); return; }
   try {
-    if (els.stage.requestFullscreen && !document.fullscreenElement) await els.stage.requestFullscreen();
+    if (els.shell.requestFullscreen && !document.fullscreenElement) await els.shell.requestFullscreen();
     const orientation = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> };
     await orientation?.lock?.('landscape');
   } catch { /* iOS 使用网页横向舞台 */ }
@@ -718,6 +785,19 @@ function applyVolume(value: number): void {
 
 async function init(): Promise<void> {
   els.roomCode.textContent = roomId ?? '—';
+  setIcon(els.pbPlay, 'pause', '暂停共享画面（语音继续）');
+  setIcon(els.pbLive, 'live', '追上最新画面');
+  setIcon(els.pbLandscape, 'landscape', '切换横屏');
+  setIcon(els.pbFullscreen, 'fullscreen', '切换全屏');
+  setIcon(els.volumeBtn, 'volume', '调节音量');
+  setIcon(els.chatToggle, 'chat', '打开聊天');
+  setIcon(els.chatClose, 'close', '收起聊天');
+  setIcon(els.emojiToggle, 'smile', '选择表情');
+  setIcon(els.pipToggle, 'eye', '显示对方摄像头');
+  setIcon(els.pipFloat, 'pip', '弹出摄像头浮窗');
+  setIcon(els.pipRemoteClose, 'close', '隐藏摄像头');
+  setIcon(must('#resume-voice'), 'volume', '恢复对方语音');
+  renderCameraButton();
   renderMicButton();
   setupChat();
   await loadIceServers();
@@ -755,11 +835,18 @@ async function init(): Promise<void> {
   });
   applyVolume(Number(localStorage.getItem(VOLUME_KEY) ?? '1'));
 
+  const closeChat = (): void => {
+    els.chatPanel.classList.add('hidden');
+    els.emojiPanel.classList.add('hidden');
+    document.body.classList.remove('composing');
+    els.chatInput.blur();
+    updateViewport();
+  };
   els.chatToggle.addEventListener('click', () => {
-    els.chatPanel.classList.remove("quick-compose");
-    els.chatPanel.classList.toggle("hidden");
+    if (!els.chatPanel.classList.contains('hidden')) { closeChat(); return; }
+    els.chatPanel.classList.remove('quick-compose', 'hidden');
   });
-  els.chatClose.addEventListener('click', () => { els.chatInput.blur(); els.chatPanel.classList.add('hidden'); });
+  els.chatClose.addEventListener('click', closeChat);
 
   els.micBtn.addEventListener('click', () => void toggleMic());
   els.cameraBtn.addEventListener('click', () => void toggleCamera());
@@ -782,15 +869,23 @@ async function init(): Promise<void> {
     document.body.classList.toggle('is-fullscreen', !!document.fullscreenElement);
   });
   // ---- 自制控制条 ----
+  els.pbLive.addEventListener('click', () => void catchUpToLive());
+  els.pbBuffer.addEventListener('click', () => {
+    playbackBufferMs = playbackBufferMs > 0 ? 0 : 1000;
+    const supported = applyPlaybackBuffer();
+    toast(supported
+      ? (playbackBufferMs ? '平稳模式：缓冲目标约 1 秒，实际延迟由浏览器决定' : '已切换实时模式，可点 ⟳ 追赶最新画面')
+      : '当前浏览器不支持全部媒体的缓冲设置，保持自动缓冲');
+  });
   els.pbPlay.addEventListener('click', () => {
     if (els.video.paused) void els.video.play().catch(() => {});
     else els.video.pause();
   });
   els.video.addEventListener('play', () => {
-    els.pbPlay.textContent = '⏸';
+    setIcon(els.pbPlay, 'pause', '暂停共享画面（语音继续）');
   });
   els.video.addEventListener('pause', () => {
-    els.pbPlay.textContent = '▶';
+    setIcon(els.pbPlay, 'play', '播放共享画面');
   });
 
   // 两个弹幕开关互相同步
@@ -846,8 +941,8 @@ async function init(): Promise<void> {
   window.visualViewport?.addEventListener('resize', updateViewport);
   window.visualViewport?.addEventListener('scroll', updateViewport);
   window.addEventListener('resize', updateViewport);
+  // 只有明确收起才退出编辑状态；Send / 表情和系统收键盘都不改变舞台。
   els.chatInput.addEventListener('focus', () => { document.body.classList.add('composing'); updateViewport(); });
-  els.chatInput.addEventListener('blur', () => { document.body.classList.remove('composing'); updateViewport(); });
   els.quickSend.addEventListener('click', () => { els.chatPanel.classList.remove('hidden'); els.chatPanel.classList.add('quick-compose'); chat?.focusInput(); });
   let token: string | null = null;
   try { token = sessionStorage.getItem('looklook.token.' + roomId); } catch { /* storage unavailable */ }

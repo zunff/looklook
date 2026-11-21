@@ -51,6 +51,8 @@ export class Chat {
   private readonly opts: ChatOptions;
   private messages: ChatMessage[] = [];
   private stickToBottom = true;
+  private composing = false;
+  private compositionEndedAt = -Infinity;
 
   constructor(opts: ChatOptions) {
     this.opts = opts;
@@ -73,27 +75,62 @@ export class Chat {
   }
 
   focusInput(): void {
-    this.opts.inputEl.focus();
+    try { this.opts.inputEl.focus({ preventScroll: true }); }
+    catch { this.opts.inputEl.focus(); }
+  }
+
+  // 在失焦和 iOS 键盘收起之前操作；随后的兼容 click 只消费，不再执行。
+  private bindPress(button: HTMLButtonElement, action: () => void): void {
+    let pressed = false;
+    const press = (event: Event): void => {
+      if (typeof PointerEvent !== 'undefined' && event instanceof PointerEvent && (!event.isPrimary || event.button !== 0)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pressed = true;
+      action();
+    };
+    if ('PointerEvent' in window) button.addEventListener('pointerdown', press);
+    else button.addEventListener('touchstart', press, { passive: false });
+    button.addEventListener('keydown', () => { pressed = false; });
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!pressed) action(); // 键盘 / 辅助技术，以及无 pointer 的鼠标。
+      pressed = false;
+    });
   }
 
   // -------------------------------------------------------------- 内部
 
   private bind(): void {
+    const input = this.opts.inputEl;
+    input.addEventListener('compositionstart', () => { this.composing = true; });
+    input.addEventListener('compositionend', () => {
+      this.composing = false;
+      this.compositionEndedAt = performance.now();
+    });
+    input.addEventListener('keydown', (event) => {
+      // Safari 有时先发 compositionend，再发用于确认候选词的 Enter。
+      if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229 ||
+          this.composing || performance.now() - this.compositionEndedAt < 50)) event.preventDefault();
+    });
     this.opts.formEl.addEventListener('submit', (event) => {
       event.preventDefault();
       this.submit();
     });
+    const send = this.opts.formEl.querySelector<HTMLButtonElement>('button[type="submit"]');
+    if (send) this.bindPress(send, () => this.submit());
 
-    this.opts.emojiBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
+    this.bindPress(this.opts.emojiBtn, () => {
       this.opts.emojiPanel.classList.toggle('hidden');
+      this.focusInput();
     });
 
     // 点别处收起表情面板
     document.addEventListener('click', (event) => {
       if (this.opts.emojiPanel.classList.contains('hidden')) return;
       const target = event.target as Node;
-      if (this.opts.emojiPanel.contains(target) || this.opts.emojiBtn.contains(target)) return;
+      if (this.opts.formEl.contains(target)) return;
       this.opts.emojiPanel.classList.add('hidden');
     });
 
@@ -106,6 +143,7 @@ export class Chat {
   }
 
   private submit(): void {
+    if (this.composing) return;
     const text = this.opts.inputEl.value.trim().slice(0, MAX_LENGTH);
     if (!text || this.opts.canSend?.() === false) return;
 
@@ -130,10 +168,15 @@ export class Chat {
       btn.type = 'button';
       btn.className = 'emoji-btn';
       btn.textContent = emoji;
-      btn.addEventListener('click', () => {
+      this.bindPress(btn, () => {
+        if (this.composing) return;
         const input = this.opts.inputEl;
-        input.value = (input.value + emoji).slice(0, MAX_LENGTH);
-        input.focus();
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? start;
+        if (input.value.length - (end - start) + emoji.length > MAX_LENGTH) return;
+        input.setRangeText(emoji, start, end, 'end');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        this.focusInput();
       });
       panel.appendChild(btn);
     }

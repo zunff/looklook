@@ -16,6 +16,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "mysql2": "^3.24.6",
     "ws": "^8.18.0"
   },
   "devDependencies": {

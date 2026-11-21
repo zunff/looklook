@@ -10,7 +10,8 @@
   <link rel="stylesheet" href="/watch.css" />
 </head>
 <body class="watching">
-  <main id="watch-stage">
+  <main id="watch-shell">
+  <div id="watch-stage">
   <div class="player-shell">
     <!-- 不要用原生 controls：手机上点全屏会交给系统播放器，
          我们的弹幕和按钮全部消失。控制条自己做。 -->
@@ -44,37 +45,20 @@
     <button class="btn icon" id="volume-btn" title="对方音量">🔊</button>
     <button class="btn icon" id="chat-toggle" title="聊天">💬</button>
     <button class="btn icon" id="camera-btn" title="摄像头">📷</button>
+    <button class="pb-btn" id="pb-buffer" title="接收画面后尝试启用约 1.5 秒缓冲目标" aria-label="切换平稳或实时播放模式" aria-pressed="false">自动</button>
   </div>
 
   <div class="play-bar" id="play-bar">
     <button class="pb-compose" id="quick-send" title="发送弹幕">发弹幕…</button>
     <button class="pb-btn" id="pb-play" title="暂停共享画面（语音继续）">⏸</button>
+    <button class="pb-btn" id="pb-live" title="追上最新：切换实时模式并重新播放" aria-label="追上最新画面">⟳</button>
     <label class="pb-toggle"><input type="checkbox" id="pb-danmaku" checked /><span>弹幕</span></label>
     <span class="pb-status" id="pb-status"></span>
     <button class="pb-btn" id="pb-landscape" title="横屏">↻</button>
     <button class="pb-btn" id="pb-fullscreen" title="全屏">⛶</button>
   </div>
 
-  <section class="chat-panel hidden" id="chat-panel">
-    <header class="chat-head">
-      <span class="chat-title">聊天</span>
-      <label class="danmaku-toggle" title="只控制你是否看到弹幕">
-        <input type="checkbox" id="danmaku-toggle" checked />
-        <span>弹幕</span>
-      </label>
-      <button class="pip-btn" id="chat-close" title="收起">×</button>
-    </header>
-    <div class="chat-list" id="chat-list">
-      <p class="chat-empty" id="chat-empty">还没有消息，说点什么吧</p>
-    </div>
-    <form class="chat-form" id="chat-form">
-      <label class="send-mode"><input type="checkbox" id="send-danmaku" checked />发送为弹幕</label>
-      <button type="button" class="emoji-toggle" id="emoji-toggle" title="表情">😊</button>
-      <input type="text" id="chat-input" placeholder="说点什么…" maxlength="300" autocomplete="off" />
-      <button type="submit" class="btn small primary">发送</button>
-      <div class="emoji-panel hidden" id="emoji-panel"></div>
-    </form>
-  </section>
+
 
   <div class="overlay" id="overlay">
     <h2 id="overlay-title">准备进入</h2>
@@ -101,6 +85,27 @@
     <span class="volume-value" id="volume-value">100%</span>
   </div>
 
+  </div>
+  <section class="chat-panel hidden" id="chat-panel">
+    <header class="chat-head">
+      <span class="chat-title">聊天</span>
+      <label class="danmaku-toggle" title="只控制你是否看到弹幕">
+        <input type="checkbox" id="danmaku-toggle" checked />
+        <span>弹幕</span>
+      </label>
+      <button class="pip-btn" id="chat-close" title="收起">×</button>
+    </header>
+    <div class="chat-list" id="chat-list">
+      <p class="chat-empty" id="chat-empty">还没有消息，说点什么吧</p>
+    </div>
+    <form class="chat-form" id="chat-form">
+      <label class="send-mode"><input type="checkbox" id="send-danmaku" checked />发送为弹幕</label>
+      <button type="button" class="emoji-toggle" id="emoji-toggle" title="表情">😊</button>
+      <input type="text" id="chat-input" placeholder="说点什么…" maxlength="300" autocomplete="off" />
+      <button type="submit" class="btn small primary">发送</button>
+      <div class="emoji-panel hidden" id="emoji-panel"></div>
+    </form>
+  </section>
   </main>
   <script type="module" src="/client/watch.js"></script>
 </body>

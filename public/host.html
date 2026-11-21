@@ -39,12 +39,6 @@
     </div>
 
     <div class="card">
-      <h2>观众 <span class="viewer-count" id="viewer-count">0 / 4</span></h2>
-      <ul class="viewer-list" id="viewer-list"></ul>
-      <p class="hint viewer-empty" id="viewer-empty">还没有观众进入房间。把上面的链接发给对方即可。</p>
-    </div>
-
-    <div class="card">
       <h2>固定房间（可选）</h2>
       <p class="hint">
         建一个每天都进的房间：链接固定不变、进入需要密码、聊天记录一直留着。
@@ -92,28 +86,11 @@
       </div>
     </div>
 
-    <div class="card">
-      <h2>3 · 语音与摄像头</h2>
-      <div class="row">
-        <button class="btn" id="mic-btn">🎤 开麦</button>
-        <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
-        <button class="btn" id="camera-btn">📷 开摄像头</button>
-        <button class="btn hidden" id="pip-toggle" title="显示对方摄像头">👁 显示对方</button>
-      </div>
-      <div class="row volume-row">
-        <span class="audio-label">对方语音</span>
-        <input type="range" id="volume-slider" min="0" max="1" step="0.05" value="1" />
-        <span class="volume-value" id="volume-value">100%</span>
-      </div>
-      <p class="hint">
-        双方都可以单独开关自己的麦克风和摄像头。建议戴耳机 —— 外放时浏览器会把播放中的声音
-        当成回声消掉，对方会听不清你说话。
-      </p>
-    </div>
-
     <audio id="remote-voice" autoplay></audio>
 
+    <section id="host-stage" aria-label="共享画面和互动">
     <div class="preview" id="preview">
+      <button type="button" class="btn host-enlarge" id="host-fullscreen" aria-pressed="false" aria-label="放大共享画面并保留互动">⛶ 放大画面</button>
       <div class="placeholder" id="preview-placeholder">还没有开始共享</div>
       <video id="local-video" muted autoplay playsinline></video>
 
@@ -134,6 +111,54 @@
         </div>
       </div>
     </div>
+    <div class="card host-controls">
+      <h2>3 · 语音与摄像头</h2>
+      <div class="row">
+        <button class="btn" id="mic-btn">🎤 开麦</button>
+        <span class="mic-meter" id="mic-level" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <button class="btn" id="camera-btn">📷 开摄像头</button>
+        <button class="btn hidden" id="pip-toggle" title="显示对方摄像头">👁 显示对方</button>
+      </div>
+      <div class="row volume-row">
+        <span class="audio-label">对方语音</span>
+        <input type="range" id="volume-slider" min="0" max="1" step="0.05" value="1" />
+        <span class="volume-value" id="volume-value">100%</span>
+      </div>
+      <p class="hint">
+        双方都可以单独开关自己的麦克风和摄像头。建议戴耳机 —— 外放时浏览器会把播放中的声音
+        当成回声消掉，对方会听不清你说话。
+      </p>
+    </div>
+      <aside class="host-sidebar">
+    <div class="card">
+      <h2>观众 <span class="viewer-count" id="viewer-count">0 / 4</span></h2>
+      <ul class="viewer-list" id="viewer-list"></ul>
+      <p class="hint viewer-empty" id="viewer-empty">还没有观众进入房间。把上面的链接发给对方即可。</p>
+    </div>
+    <div class="card">
+      <h2>4 · 聊天</h2>
+      <section class="chat-panel embedded" id="chat-panel">
+        <header class="chat-head">
+          <span class="chat-title">消息</span>
+          <button type="button" class="pip-btn host-compose-close" id="host-chat-close" title="收起输入" aria-label="收起输入">×</button>
+          <label class="danmaku-toggle" title="开启后消息会飘过画面">
+            <input type="checkbox" id="danmaku-toggle" checked />
+            <span>弹幕</span>
+          </label>
+        </header>
+        <div class="chat-list" id="chat-list">
+          <p class="chat-empty" id="chat-empty">还没有消息，说点什么吧</p>
+        </div>
+        <form class="chat-form" id="chat-form">
+          <button type="button" class="emoji-toggle" id="emoji-toggle" title="表情">😊</button>
+          <input type="text" id="chat-input" placeholder="说点什么…" maxlength="300" autocomplete="off" />
+          <button type="submit" class="btn small primary">发送</button>
+          <div class="emoji-panel hidden" id="emoji-panel"></div>
+        </form>
+      </section>
+    </div>
+      </aside>
+    </section>
 
     <div class="row audio-row">
       <span class="audio-label">共享音量</span>
@@ -156,28 +181,6 @@
         说明平台的 DRM 拦截了屏幕捕获。会员内容常见，免费内容一般不会。
         先试免费/预告内容确认链路是通的，再去判断是不是 DRM 的问题。
       </p>
-    </div>
-
-    <div class="card">
-      <h2>4 · 聊天</h2>
-      <section class="chat-panel embedded" id="chat-panel">
-        <header class="chat-head">
-          <span class="chat-title">消息</span>
-          <label class="danmaku-toggle" title="开启后消息会飘过画面">
-            <input type="checkbox" id="danmaku-toggle" checked />
-            <span>弹幕</span>
-          </label>
-        </header>
-        <div class="chat-list" id="chat-list">
-          <p class="chat-empty" id="chat-empty">还没有消息，说点什么吧</p>
-        </div>
-        <form class="chat-form" id="chat-form">
-          <button type="button" class="emoji-toggle" id="emoji-toggle" title="表情">😊</button>
-          <input type="text" id="chat-input" placeholder="说点什么…" maxlength="300" autocomplete="off" />
-          <button type="submit" class="btn small primary">发送</button>
-          <div class="emoji-panel hidden" id="emoji-panel"></div>
-        </form>
-      </section>
     </div>
 
     <div class="card">

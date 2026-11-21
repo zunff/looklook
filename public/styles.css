@@ -912,6 +912,61 @@ body.is-fullscreen .pip-local { display: none !important; }
 
 .emoji-btn:hover { background: rgba(255, 255, 255, 0.1); }
 
+/* 触屏编辑器：避免 iOS 自动缩放；按钮先处理 pointerdown，保留输入焦点。 */
+.chat-form input[type="text"] { font-size: 16px; }
+.chat-form button { touch-action: manipulation; }
+
+/* 房主全屏包含整个互动区，而非原生 video 全屏。 */
+#host-stage { position: relative; display: grid; gap: 12px; }
+#host-stage > .preview { margin: 0; min-width: 0; }
+#host-stage .card { margin: 0; min-width: 0; }
+#host-stage .viewer-item { flex-wrap: wrap; }
+#host-stage .viewer-id { flex-basis: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#host-stage .viewer-item button { flex-shrink: 0; }
+.host-sidebar { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; min-height: 0; }
+.host-enlarge { position: absolute; top: 12px; right: 12px; z-index: 30; min-height: 44px; background: rgba(14, 17, 22, .94); border-color: #ffffff70; color: #fff; }
+.host-compose-close { display: none; margin-left: auto; width: 36px; height: 36px; }
+body.host-expanded { overflow: hidden; }
+#host-stage:fullscreen,
+body.host-expanded #host-stage {
+  position: fixed; inset: 0; z-index: 100; width: 100%; height: 100dvh;
+  box-sizing: border-box; padding: max(8px, env(safe-area-inset-top, 0px)) 8px max(8px, env(safe-area-inset-bottom, 0px));
+  background: #080a0d; grid-template-columns: minmax(0, 1fr) 320px; grid-template-rows: minmax(0, 1fr) auto; gap: 8px;
+}
+body.host-expanded #host-stage > .preview { grid-column: 1; grid-row: 1; height: 100%; min-height: 0; aspect-ratio: auto; }
+body.host-expanded #host-stage > .preview > video { height: 100%; object-fit: contain; }
+body.host-expanded .host-controls { grid-column: 1; grid-row: 2; padding: 10px; }
+body.host-expanded .host-controls h2, body.host-expanded .host-controls .hint { display: none; }
+body.host-expanded .host-controls .row { margin: 0; }
+body.host-expanded .host-controls .volume-row { margin-top: 8px; }
+body.host-expanded .host-sidebar { grid-column: 2; grid-row: 1 / -1; display: flex; flex-direction: column; overflow-y: auto; }
+body.host-expanded .host-sidebar > .card { padding: 12px; }
+body.host-expanded .host-sidebar > .card:last-child { flex: 1; min-height: 200px; display: flex; flex-direction: column; }
+body.host-expanded .host-sidebar .chat-panel { flex: 1; max-height: none; }
+body.host-expanded #host-stage .pip-local:not(.hidden) { display: flex !important; }
+#host-stage .chat-form { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; }
+#host-stage .emoji-panel { position: static; grid-column: 1 / -1; grid-row: 1; max-height: 150px; }
+#host-stage .chat-form > .emoji-toggle { grid-column: 1; grid-row: 2; }
+#host-stage .chat-form input { grid-column: 2; grid-row: 2; width: 100%; }
+#host-stage .chat-form > button[type="submit"] { grid-column: 3; grid-row: 2; }
+body.host-composing #host-stage #chat-panel {
+  position: fixed; z-index: 110; left: calc(var(--composer-left, 0px) + 8px);
+  bottom: calc(var(--keyboard-height, 0px) + 8px); width: min(480px, calc(var(--composer-width, 100vw) - 16px));
+  max-height: calc(var(--composer-height, 100dvh) - 16px); background: var(--surface-2); box-shadow: 0 12px 40px #000a;
+}
+body.host-composing .host-compose-close { display: flex; }
+body.host-composing #host-stage .chat-list { min-height: 0; }
+body.host-composing #host-stage .chat-form { max-height: calc(var(--composer-height, 100dvh) - 60px); overflow-y: auto; }
+body.host-composing #host-stage .emoji-panel { max-height: min(150px, calc(var(--composer-height, 100dvh) - 170px)); }
+@media (max-width: 760px) {
+  .host-sidebar { grid-template-columns: 1fr; }
+  body.host-expanded #host-stage { grid-template-columns: 1fr; grid-template-rows: minmax(100px, 1fr) auto minmax(120px, 38%); }
+  body.host-expanded .host-sidebar { grid-column: 1; grid-row: 3; display: grid; grid-template-columns: minmax(120px, 1fr) minmax(0, 2fr); }
+  body.host-expanded .host-sidebar > .card:last-child { min-height: 0; }
+  body.host-expanded .host-sidebar h2 { font-size: 14px; margin-bottom: 8px; }
+  body.host-expanded .host-sidebar .chat-panel { min-height: 0; }
+}
+
 /* -------- 观众端 -------- */
 
 .player-shell {

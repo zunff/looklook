@@ -1,11 +1,14 @@
-/* 所有浮层属于同一个可旋转舞台，保留弹幕及互动。 */
+/* 聊天层在旋转舞台外，但仍属于同一个全屏容器。 */
+#watch-shell { position: fixed; inset: 0; background: #000; isolation: isolate; }
 #watch-stage { position: fixed; left: 0; top: var(--view-top, 0px); width: var(--view-width, 100vw); height: var(--view-height, 100dvh); overflow: hidden; background: #000; isolation: isolate; }
-#watch-stage .player-shell, #watch-stage .float-bar, #watch-stage .play-bar, #watch-stage .chat-panel, #watch-stage .volume-panel, #watch-stage .overlay { position: absolute; }
+#watch-stage .player-shell, #watch-stage .float-bar, #watch-stage .play-bar, #watch-stage .volume-panel, #watch-stage .overlay { position: absolute; }
 body.forced-landscape #watch-stage { width: var(--view-height); height: var(--view-width); transform-origin: 0 0; transform: translateX(var(--view-width)) rotate(90deg); --safe-top: env(safe-area-inset-left, 0px); --safe-bottom: env(safe-area-inset-right, 0px); --safe-left: env(safe-area-inset-bottom, 0px); --safe-right: env(safe-area-inset-top, 0px); }
-#watch-stage:fullscreen { width: 100%; height: 100%; top: 0; }
+#watch-shell:fullscreen { width: 100%; height: 100%; }
 #watch-stage .float-bar { max-width: calc(100% - 24px); flex-wrap: wrap; }
-#watch-stage .play-bar { max-width: calc(100% - 24px); gap: 4px; padding: 6px 8px; }
-#watch-stage .pb-status { display: none; }
+#watch-stage .play-bar { max-width: calc(100% - 24px); gap: 4px; padding: 6px 8px; flex-wrap: wrap; justify-content: center; }
+#watch-stage #pb-buffer { font-size: 12px; }
+#watch-stage #pb-buffer[aria-pressed="true"] { color: var(--accent); }
+#watch-stage .pb-status { display: block; width: 100%; text-align: center; font-size: 11px; color: #c4ccd8; }
 .pb-compose { border: 1px solid #ffffff30; border-radius: 22px; padding: 10px 16px; background: #ffffff10; color: #e9edf3; font: inherit; white-space: nowrap; min-height: 44px; }
 #watch-stage .pb-btn { min-width: 44px; height: 44px; }
 #watch-stage .pip-slot video, #watch-stage .pip-off { pointer-events: none; }
@@ -15,20 +18,65 @@ body.forced-landscape #watch-stage { width: var(--view-height); height: var(--vi
 #watch-stage .pip-local, #watch-stage .pip-remote { bottom: 90px; }
 #watch-stage .danmaku-layer { bottom: 90px; top: 72px; }
 #watch-stage .danmaku { font-size: 18px; }
-#watch-stage .chat-panel { max-height: calc(100% - 90px); bottom: max(8px, var(--safe-bottom)); }
-#watch-stage .chat-panel.quick-compose .chat-list { display: none; }
-#watch-stage .chat-form { flex-wrap: wrap; }
+#watch-shell .chat-panel { max-height: calc(100% - 90px); bottom: max(8px, var(--safe-bottom)); }
+#watch-shell .chat-panel.quick-compose .chat-list { display: none; }
+#watch-shell .chat-form { flex-wrap: wrap; }
 .send-mode { width: 100%; font-size: 12px; color: var(--muted); display: flex; gap: 6px; align-items: center; }
-#watch-stage .chat-form input[type="text"] { font-size: 16px; min-height: 44px; flex: 1; min-width: 0; }
+#watch-shell .chat-form input[type="text"] { font-size: 16px; min-height: 44px; flex: 1; min-width: 0; }
 body.composing #watch-stage .float-bar, body.composing #watch-stage .play-bar { visibility: hidden; }
-body.composing #watch-stage .chat-panel { left: 8px; right: 8px; width: auto; max-height: calc(100% - 16px); }
-#watch-stage .chat-panel .btn { min-height: 44px; }
+
+#watch-shell .chat-panel .btn { min-height: 44px; }
 body.is-fullscreen #watch-stage .pip-local:not(.hidden) { display: flex !important; }
 @media (pointer: coarse) { #watch-stage .mic-meter { display: none; } #watch-stage .float-bar .btn.icon { width: 44px; height: 44px; } }
-@media (max-height: 500px) and (orientation: landscape) { #watch-stage .chat-panel { width: min(400px, 60%); left: auto; right: 8px; } #watch-stage .pip-slot { width: 17%; min-width: 76px; } }
-body.forced-landscape #watch-stage .chat-panel { width: min(400px, 60%); left: auto; right: 8px; }
+@media (max-height: 500px) and (orientation: landscape) { #watch-shell .chat-panel { width: min(400px, 60%); left: auto; right: 8px; } #watch-stage .pip-slot { width: 17%; min-width: 76px; } }
+
 body.forced-landscape #watch-stage .pip-slot { width: 17%; min-width: 76px; }
 @media (max-width: 380px) { #watch-stage .pb-compose { padding: 8px; } #watch-stage .pb-toggle { padding: 0; gap: 2px; } }
 
 body.immersive #watch-stage .float-bar { background: transparent; border-color: transparent; }
-body.immersive #watch-stage .play-bar { bottom: max(4px, var(--safe-bottom)); }
+body.immersive #watch-stage .play-bar { bottom: max(12px, var(--safe-bottom)); }
+
+/* 统一为播放器式的单色线框图标，触摸目标仍保持 44px。 */
+.player-icon { width: 22px; height: 22px; display: block; flex: none; pointer-events: none; }
+#watch-shell .emoji-toggle, #watch-stage .pip-btn { display: inline-flex; align-items: center; justify-content: center; color: #e9edf3; }
+#watch-stage .float-bar .btn.on { color: #fff; background: #ffffff20; }
+#watch-stage .pb-btn { flex-shrink: 0; }
+#watch-stage .pb-compose { flex: 1 1 64px; min-width: 0; padding: 10px 8px; text-align: left; color: #cbd0d8; }
+#watch-stage .pb-toggle { padding: 0 4px; gap: 4px; }
+#watch-stage input[type="checkbox"] { accent-color: #cbd0d8; }
+#watch-stage button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* 表情面板参与布局，不再绝对定位到父容器外被 overflow:hidden 裁掉。 */
+#watch-shell .chat-panel { max-height: calc(100% - 100px); }
+#watch-shell .chat-list { min-height: 0; }
+#watch-shell .chat-form { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; flex-shrink: 1; min-height: 0; max-height: calc(var(--view-height, 100dvh) - 120px); overflow-y: auto; overscroll-behavior: contain; }
+#watch-shell .send-mode { grid-column: 1 / -1; grid-row: 1; }
+#watch-shell .emoji-panel { position: static; grid-column: 1 / -1; grid-row: 2; grid-template-columns: repeat(6, minmax(0, 1fr)); max-height: min(240px, 32dvh); min-height: 0; padding: 8px; margin: 4px 0; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+#watch-shell .emoji-btn { min-height: 40px; font-size: 24px; }
+#watch-shell .emoji-toggle { grid-column: 1; grid-row: 3; width: 44px; height: 44px; }
+#watch-shell .chat-form input[type="text"] { grid-column: 2; grid-row: 3; width: 100%; }
+#watch-shell .chat-form > button[type="submit"] { grid-column: 3; grid-row: 3; }
+
+/* 竖屏抬高控制区，远离 Home 指示条；横屏仍靠近视频边缘。 */
+@media (max-width: 600px) {
+  #watch-stage .float-bar { opacity: 1; }
+  #watch-stage .float-bar .pill, #watch-stage .mic-meter { display: none; }
+}
+@media (orientation: portrait) {
+  body:not(.forced-landscape) #watch-stage .play-bar { bottom: calc(clamp(28px, 5dvh, 56px) + var(--safe-bottom)); width: calc(100% - 32px); box-sizing: border-box; }
+  body:not(.forced-landscape) #watch-shell .chat-panel { bottom: calc(24px + var(--safe-bottom)); }
+}
+
+
+/* 键盘只移动独立的编辑层，不重排 / 旋转视频舞台。失焦不关闭编辑器。 */
+#watch-shell #chat-panel {
+  position: fixed;
+  left: calc(var(--composer-left, 0px) + 8px);
+  right: auto;
+  bottom: calc(var(--keyboard-height, 0px) + max(8px, env(safe-area-inset-bottom, 0px)));
+  width: min(400px, calc(var(--composer-width, 100vw) - 16px));
+  max-height: calc(var(--composer-height, 100dvh) - 16px);
+}
+body.composing #watch-shell #chat-panel { width: calc(var(--composer-width, 100vw) - 16px); }
+#watch-shell .chat-form { max-height: calc(var(--composer-height, 100dvh) - 60px); }
+#watch-shell .emoji-panel { max-height: min(190px, calc(var(--composer-height, 100dvh) - 170px)); }

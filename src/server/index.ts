@@ -1,3 +1,4 @@
+import { Accounts } from './accounts.js';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -69,6 +70,7 @@ function loadEnv(): void {
 }
 
 loadEnv();
+const accounts = new Accounts();
 
 // ---------------------------------------------------------------- 配置
 
@@ -520,6 +522,23 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  if (await accounts.handle(req, res, url, {
+    list: () => [...rooms.values()].map(r => ({ id: r.id, name: r.name, createdAt: r.createdAt, viewerCount: r.viewers.size, hostOnline: isOnline(r.host) })),
+    exists: id => rooms.has(id),
+    hostKey: id => rooms.get(id)?.hostKey ?? null,
+    verifyClaim: (id, key) => !!key && !!rooms.get(id) && safeEqual(key, rooms.get(id)!.hostKey),
+    remove: id => {
+      const room = rooms.get(id); if (!room) return;
+      rooms.delete(id);
+      savePersistentRooms();
+      room.host?.close(4004, 'room deleted');
+      for (const viewer of room.viewers.values()) viewer.socket.close(4004, 'room deleted');
+      room.viewers.clear();
+      for (const [token, entry] of unlockTokens) if (entry.roomId === id) unlockTokens.delete(token);
+    },
+  })) return;
+  if (pathname === '/account') { await sendFile(res, join(PUBLIC_DIR, 'account.html')); return; }
+
   // ---- 房间列表：首页用，只暴露「能看见的东西」，不含任何凭证 ----
   if (pathname === '/api/rooms' && req.method === 'GET') {
     const list = [...rooms.values()]
@@ -540,6 +559,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   // ---- 建房：只有这一条路，必须有密码 ----
   if (pathname === '/api/room/persistent' && req.method === 'POST') {
+    const owner = await accounts.user(req);
+    if (accounts.enabled && !owner) { sendJson(res, 401, { error: '请先登录账号再创建房间' }); return; }
+    if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) { sendJson(res, 403, {error:'不允许跨站操作'}); return; }
     let body: { id?: unknown; name?: unknown; password?: unknown };
     try {
       body = (await readJson(req)) as typeof body;
@@ -584,6 +606,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const room = createRoom(id, name, password);
+    if (accounts.enabled && owner) {
+      try {
+        await accounts.saveOwnedRoom(id, {id, name: room.name, hostKey: room.hostKey, passwordHash: room.passwordHash, salt: room.salt, createdAt: room.createdAt}, owner);
+      } catch (err) {
+        rooms.delete(id); savePersistentRooms(); throw err;
+      }
+    }
     console.log(`[room] created ${room.id}（${rooms.size} 个房间）`);
     sendJson(res, 200, { roomId: room.id, hostKey: room.hostKey, name: room.name });
     return;
@@ -792,6 +821,10 @@ function joinViewer(room: Room, ws: WebSocket, resumeId: string | null): ViewerJ
 }
 
 wss.on('connection', (ws: LiveSocket, req: IncomingMessage) => {
+  void authenticateSocket(ws, req).catch(() => ws.close(1011, 'authentication unavailable'));
+});
+
+async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const roomId = url.searchParams.get('room');
   const roleParam = url.searchParams.get('role');
@@ -812,6 +845,11 @@ wss.on('connection', (ws: LiveSocket, req: IncomingMessage) => {
     ws.close(CloseCode.badHostKey, 'bad host key');
     return;
   }
+  if (role === 'host' && await accounts.hasOwner(room.id)) {
+    const owner = await accounts.user(req);
+    if (!owner || !await accounts.own(room.id, owner)) { ws.close(4003, 'account login required'); return; }
+  }
+  if (ws.readyState !== WS_OPEN) return;
   // 固定房间：观众必须先用密码换到 token 才能进
   if (role === 'viewer' && room.passwordHash) {
     const token = url.searchParams.get('token');
@@ -976,7 +1014,7 @@ wss.on('connection', (ws: LiveSocket, req: IncomingMessage) => {
       /* ignore */
     }
   });
-});
+}
 
 setInterval(() => {
   for (const client of wss.clients) {
@@ -996,7 +1034,19 @@ setInterval(() => {
 
 // ---------------------------------------------------------------- 启动
 
+await accounts.init();
 loadPersistentRooms();
+if (accounts.enabled) {
+  if (!persistenceWritable) throw new Error('房间文件有损坏，拒绝自动迁移');
+  await accounts.migrate([...rooms.values()].map(r => ({id:r.id, name:r.name,hostKey:r.hostKey,passwordHash:r.passwordHash,salt:r.salt,createdAt:r.createdAt})));
+  const stored = await accounts.roomData() as StoredRoom[];
+  rooms.clear();
+  for (const item of stored) {
+    if (!item?.id || !item.hostKey || !ROOM_ID_SHAPE.test(item.id)) throw new Error('数据库房间记录损坏');
+    rooms.set(item.id, {...item,host:null,viewers:new Map()});
+  }
+  savePersistentRooms();
+}
 
 server.listen(PORT, HOST, () => {
   const hasTurn = ICE_SERVERS.some((s) => String(s.urls).includes('turn:'));

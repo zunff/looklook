@@ -8,6 +8,8 @@ import type { Channel, IceCandidate, IceServerConfig, SessionDescription, Signal
  * 冲突（glare）由 polite 一侧回滚解决，两侧谁是 polite 必须相反。
  */
 
+export function mediaBitrateForViewers(count: number): number { return count <= 1 ? 8_000_000 : count === 2 ? 6_000_000 : 4_500_000; }
+
 export interface PeerStats {
   outBitrateBps?: number;
   inBitrateBps?: number;
@@ -23,9 +25,11 @@ export interface PeerLinkOptions {
   iceServers: IceServerConfig[];
   /** 冲突时让这一步。两侧必须一个 true 一个 false */
   polite: boolean;
-  /** 视频发送码率上限，默认 8Mbps（屏幕共享）；摄像头场景该压低 */
+  /** 视频发送码率上限，默认 6Mbps（屏幕共享）；摄像头场景该压低 */
   videoBitrate?: number;
   videoFramerate?: number;
+  /** 网络拥塞时在清晰度和帧率之间均衡降级 */
+  degradationPreference?: RTCDegradationPreference;
   send: (msg: SignalMessage) => void;
   onState?: (state: RTCPeerConnectionState) => void;
   onTrack?: (stream: MediaStream) => void;
@@ -37,6 +41,7 @@ export class PeerLink {
   readonly pc: RTCPeerConnection;
 
   private readonly opts: PeerLinkOptions;
+  private tuning: Promise<void> = Promise.resolve();
   private pendingIce: IceCandidate[] = [];
   private makingOffer = false;
   private ignoreOffer = false;
@@ -83,6 +88,7 @@ export class PeerLink {
     };
 
     this.pc.onconnectionstatechange = () => {
+      if (this.pc.connectionState === "connected") this.setVideoBitrate(this.opts.videoBitrate ?? 8_000_000);
       this.opts.onState?.(this.pc.connectionState);
     };
   }
@@ -94,19 +100,27 @@ export class PeerLink {
   }
 
   /**
-   * 默认的带宽自适应会在网络变差时同时降分辨率 —— 对影视内容很糟，
-   * 字幕会先糊掉。这里明确要求宁可掉帧也别掉分辨率，并把码率上限放开到 8Mbps。
+   * 默认让浏览器在分辨率、帧率和码率之间均衡降级。
+   * 比强制维持分辨率更不容易在网络波动时出现卡顿。
    */
+  setVideoBitrate(bitrate: number): void {
+    this.opts.videoBitrate = bitrate;
+    this.tuning = this.tuning.then(async () => {
+      if (this.pc.connectionState === 'closed') return;
+      for (const sender of this.pc.getSenders()) if (sender.track?.kind === 'video') await this.tuneVideoSender(sender);
+    }).catch(() => { /* 下次连接或人数更新重试 */ });
+  }
+
   private async tuneVideoSender(sender: RTCRtpSender): Promise<void> {
     try {
       const params = sender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+      if (!params.encodings?.length) return;
       const encoding = params.encodings[0];
       if (encoding) {
         encoding.maxBitrate = this.opts.videoBitrate ?? 8_000_000;
         encoding.maxFramerate = this.opts.videoFramerate ?? 30;
       }
-      params.degradationPreference = 'maintain-resolution';
+      params.degradationPreference = this.opts.degradationPreference ?? 'maintain-resolution';
       await sender.setParameters(params);
     } catch (err) {
       // 有些浏览器在协商完成前不让改，不影响使用
