@@ -477,6 +477,17 @@ export class HostSession {
 
     for (const viewerId of this.viewerLinks.keys()) this.openMediaLink(viewerId);
     this.patch({});
+
+    // Chrome 会把「正在共享到 xxx」这条浏览器提示条顶在页面外侧，网页关不掉它；
+    // 进全屏后浏览器界面会整体隐藏。这里只提一次，不常驻打扰。
+    try {
+      if (!localStorage.getItem('looklook.immersiveHint')) {
+        localStorage.setItem('looklook.immersiveHint', '1');
+        toast('想藏掉浏览器顶部那条共享提示，按 F 或点右下角 ⛶ 进沉浸模式', 8000);
+      }
+    } catch {
+      /* 存储不可用时就不提示了 */
+    }
   }
 
   stopCapture(reason = '已停止共享'): void {
