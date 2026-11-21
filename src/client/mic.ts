@@ -9,16 +9,19 @@ import { AudioLevel } from './audio-level.js';
 
 const GAIN_KEY = 'looklook.micGain';
 
-const MIC_CONSTRAINTS: MediaStreamConstraints = {
+// voiceIsolation 还没进 TS 的 DOM 类型，用断言绕过去；浏览器不认识就忽略
+const MIC_CONSTRAINTS = {
   audio: {
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
+    // Chrome 起支持的人声隔离（把键盘声、音乐压下去）；不支持的浏览器直接忽略
+    voiceIsolation: true,
     channelCount: 1,
     sampleRate: 48000,
   },
   video: false,
-};
+} as MediaStreamConstraints;
 
 export class Mic {
   private stream: MediaStream | null = null;

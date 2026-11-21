@@ -34,6 +34,11 @@ export class AudioLevel {
     return this.analyser !== null;
   }
 
+  /** iOS 上上下文可能是 suspended，用户点一下屏幕再调这个 */
+  resume(): void {
+    void this.ctx?.resume().catch(() => {});
+  }
+
   sample(): number {
     const analyser = this.analyser;
     const buffer = this.buffer;

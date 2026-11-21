@@ -84,6 +84,16 @@ export class VolumeGain {
     for (const { gain } of this.routed.values()) gain.gain.value = this.volume;
   }
 
+  /**
+   * 只改某一个元素的增益。
+   * 视频要随「对方说话了」自动压低，对方语音本身不能跟着变小，所以得分开调。
+   */
+  setVolumeFor(el: HTMLMediaElement | null, value: number): void {
+    if (!el) return;
+    const item = this.routed.get(el);
+    if (item) item.gain.gain.value = Math.min(1, Math.max(0, value));
+  }
+
   get current(): number {
     return this.volume;
   }

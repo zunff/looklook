@@ -21,6 +21,7 @@ import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
 import { StatusPill } from '@/components/status-pill';
 import { canControlElementVolume } from '@/client/media-capabilities';
+import { SpeechDuck } from '@/client/speech-duck';
 import { VolumeGain } from '@/client/volume-gain';
 import { composerPlacement } from '@/client/message-composer';
 import { parseRoomId } from '@/shared/protocol';
@@ -33,6 +34,14 @@ import { Switch } from '@/ui/switch';
 import { Toaster, toast } from '@/ui/toast';
 import { useIdleTimer } from '@/ui/use-idle';
 import { cn } from '@/ui/lib/utils';
+
+function loadDuckOn(): boolean {
+  try {
+    return localStorage.getItem('looklook.duck') !== '0';
+  } catch {
+    return true;
+  }
+}
 
 export function WatchApp() {
   const roomId = React.useMemo(() => parseRoomId(location.pathname, location.search), []);
@@ -55,6 +64,11 @@ export function WatchApp() {
   const volumeControllable = React.useMemo(() => canControlElementVolume(), []);
   const [gain] = React.useState(() => new VolumeGain(!volumeControllable));
   const [gainReady, setGainReady] = React.useState(volumeControllable);
+  // 对方一说话就把视频压下去，省得字幕/台词听不清
+  const [duckOn, setDuckOn] = React.useState(loadDuckOn);
+  const [peerSpeaking, setPeerSpeaking] = React.useState(false);
+  const [duck] = React.useState(() => new SpeechDuck(setPeerSpeaking));
+  const duckFactor = React.useRef(1);
   const { idle, bump, hideNow, setPinned } = useIdleTimer(3200);
 
   React.useEffect(() => {
@@ -90,7 +104,7 @@ export function WatchApp() {
       return;
     }
     video.srcObject = session.mediaStream;
-    video.volume = session.getSnapshot().volume;
+    video.volume = Math.min(1, session.getSnapshot().volume * duckFactor.current);
     video.play().then(
       () => session.hideOverlay(),
       // 移动端 Safari 必然走到这里：手势早已过期。给一个真按钮，别留黑屏。
@@ -98,13 +112,59 @@ export function WatchApp() {
     );
   }, [session, state.hasMedia]);
 
-  React.useEffect(() => {
+  const applyOutputVolume = React.useCallback(() => {
+    const base = session.getSnapshot().volume;
     const video = videoRef.current;
-    if (video) video.volume = state.volume;
+    const ducked = Math.min(1, Math.max(0, base * duckFactor.current));
+    if (video) {
+      video.volume = ducked;
+      gain.setVolumeFor(video, ducked);
+    }
     const audio = audioRef.current;
-    if (audio) audio.volume = state.volume;
-    gain.setVolume(state.volume);
-  }, [gain, state.volume]);
+    if (audio) {
+      audio.volume = base;
+      gain.setVolumeFor(audio, base);
+    }
+  }, [gain, session]);
+
+  React.useEffect(() => {
+    applyOutputVolume();
+  }, [applyOutputVolume, state.volume]);
+
+  // 压低/恢复都走 240ms 的斜坡，别让音量啪地跳一下
+  React.useEffect(() => {
+    const to = duckOn && peerSpeaking ? 0.22 : 1;
+    const from = duckFactor.current;
+    if (from === to) return;
+    let raf = 0;
+    const start = performance.now();
+    const step = (): void => {
+      const t = Math.min(1, (performance.now() - start) / 240);
+      duckFactor.current = from + (to - from) * t;
+      applyOutputVolume();
+      if (t < 1) raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [applyOutputVolume, duckOn, peerSpeaking]);
+
+  // 对方语音流到了才谈得上检测
+  React.useEffect(() => {
+    if (!duckOn || !state.remoteVoiceReady) {
+      duck.attach(null);
+      return;
+    }
+    duck.attach(session.remoteVoiceStream);
+    return () => duck.attach(null);
+  }, [duck, duckOn, session, state.remoteVoiceReady]);
+
+  React.useEffect(() => {
+    try {
+      localStorage.setItem('looklook.duck', duckOn ? '1' : '0');
+    } catch {
+      /* 存不下不影响功能 */
+    }
+  }, [duckOn]);
 
   React.useEffect(() => {
     const audio = audioRef.current;
@@ -213,10 +273,11 @@ export function WatchApp() {
         if (!ok) return;
         gain.route(videoRef.current);
         gain.route(audioRef.current);
-        gain.setVolume(session.getSnapshot().volume);
+        applyOutputVolume();
         setGainReady(true);
       });
     }
+    duck.resume();
     const rect = event.currentTarget.getBoundingClientRect();
     const side = event.clientX - rect.left < rect.width / 2 ? 'left' : 'right';
     gesture.current = {
@@ -370,6 +431,7 @@ export function WatchApp() {
           onClick={() => {
             setVolumeOpen((open) => !open);
             setStatsOpen(false);
+            duck.resume();
           }}
           title="对方音量"
         >
@@ -439,6 +501,10 @@ export function WatchApp() {
               {Math.round(state.micGain * 100)}%
             </span>
           </div>
+          <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-border pt-3 text-[12px] text-muted">
+            <span className="whitespace-nowrap">对方说话时压低视频</span>
+            <Switch checked={duckOn} onCheckedChange={setDuckOn} aria-label="对方说话时压低视频" />
+          </label>
         </div>
       ) : null}
 

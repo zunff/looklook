@@ -201,6 +201,30 @@ voice 通道  房主 ◀──────── 麦克风 ──────▶
   观众一侧是 `polite`，冲突时回滚自己、接受房主的 offer。
 - **建议双方戴耳机**。房主外放时，浏览器会把正在播放的声音当回声消掉，对方会听不清。
 
+### 音量：iOS 上的两条 Web Audio 链路
+
+`HTMLMediaElement.volume` 在 iOS Safari 里是只读的，赋值被静默忽略，所以音量分两套：
+
+| 想调什么 | 桌面 / Android | iOS |
+| --- | --- | --- |
+| 听到的声音（对方语音 / 视频） | 元素 `.volume` | 接进 `GainNode`（`src/client/volume-gain.ts`） |
+| 我说话的声音（对方听到的） | `createMediaStreamSource → GainNode → MediaStreamDestination`，发出去的是处理后的轨道（`src/client/mic.ts`） | 同上 |
+
+两条链路都必须在用户手势里 `resume()`，起不来就退回原始路径，绝不出现「接了增益图没声音」。
+两个值分别存在 `looklook.volume` 和 `looklook.micGain`，下次进来不用重调。
+
+**麦克风增益 ≠ 降噪。** 调到 100% 以上会把底噪一起放大，真正的约束在采集时：
+`echoCancellation / noiseSuppression / autoGainControl` 全开，外加 Chrome 支持的
+`voiceIsolation`（不支持的浏览器直接忽略这个约束）。
+
+### 对方说话时自动压低视频
+
+观众端拿对方语音流喂一个 `AnalyserNode`（只接分析器，不接 destination，否则自己听到回声），
+`SpeechGate` 用带滞回的能量判决出「在说话 / 安静」，再把 `<video>` 的增益乘到 0.22，
+对方停下 500ms 后 240ms 斜坡恢复。开关在音量浮层里，存 `looklook.duck`。
+
+房主端不做这件事：房主听到的视频声来自被共享的标签页本身，不经过我们的页面，压不了。
+
 ### 两个踩过的坑
 
 1. **房主端也需要一个 `<audio>` 来播放对方的声音。** 一开始只在观众端放了
@@ -486,6 +510,9 @@ src/client/signaling.ts      带重连的 WebSocket 客户端
 src/client/mic.ts            麦克风采集
 src/client/camera.ts         摄像头采集（画中画，低码率）
 src/client/audio-level.ts    实时音量分析（电平条 + 静音检测共用）
+src/client/volume-gain.ts    输出音量：iOS 上把媒体元素接进 GainNode
+src/client/speech-duck.ts    对方语音流上挂分析器，检测到说话就让视频让路
+src/client/speech-gate.ts    「说话 / 安静」判决器（纯逻辑，带单测）
 src/client/capture-audio.ts  采集音频诊断：区分「没轨道」/「选错共享对象」/「静音」
 src/client/source-control.ts 房主页 ↔ 源控制扩展桥接的页面侧客户端
 public/                       Vite publicDir（构建时原样拷进 dist/public）
