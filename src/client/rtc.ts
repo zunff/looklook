@@ -21,6 +21,11 @@ export interface PeerStats {
   rttMs?: number;
   lossPct?: number;
   limitation?: string;
+  /**
+   * 这条链路是怎么打通的：'直连' 还是 'TURN 中继'。
+   * 「画面黑着、弹幕正常」时第一件事就看这个 —— 中继没配好时跨省往往连不上。
+   */
+  path?: string;
 }
 
 export interface PeerLinkOptions {
@@ -371,6 +376,36 @@ export class PeerLink {
     const rtt = remoteInbound?.roundTripTime ?? remoteOutbound?.roundTripTime;
     if (typeof rtt === 'number') stats.rttMs = Math.round(rtt * 1000);
 
+    stats.path = this.selectedPath(report);
+
     this.opts.onStats?.(stats);
+  }
+
+  /**
+   * 实际选中的那条候选对是直连还是中继。
+   * 跨省/跨运营商的对称 NAT 只能靠 TURN，而 TURN 端口没放行时表现就是
+   * 「弹幕正常、画面永远黑着」—— 所以这个字段值得显示出来。
+   */
+  private selectedPath(report: RTCStatsReport): string | undefined {
+    const byId = new Map<string, RTCStats & Record<string, unknown>>();
+    let selectedPairId = '';
+    report.forEach((entry) => {
+      const item = entry as RTCStats & Record<string, unknown>;
+      byId.set(item.id, item);
+      if (item.type === 'transport' && typeof item.selectedCandidatePairId === 'string') {
+        selectedPairId = item.selectedCandidatePairId;
+      }
+    });
+    if (!selectedPairId) return undefined;
+    const pair = byId.get(selectedPairId);
+    if (!pair) return undefined;
+    const local = byId.get(String(pair.localCandidateId ?? ''));
+    const remote = byId.get(String(pair.remoteCandidateId ?? ''));
+    const types = [local?.candidateType, remote?.candidateType].filter(
+      (value): value is string => typeof value === 'string',
+    );
+    if (types.length === 0) return undefined;
+    if (types.includes('relay')) return 'TURN 中继';
+    return '直连';
   }
 }

@@ -799,7 +799,7 @@ export class HostSession {
         rtt: stats.rttMs !== undefined ? `${stats.rttMs} ms` : '—',
         loss: stats.lossPct !== undefined ? `${stats.lossPct.toFixed(1)}%` : '—',
       },
-      qualityStatus: `目标 ${this.snapshot.quality} · 实际采集 ${source?.width ?? '?'}×${source?.height ?? '?'} · 编码发送 ${stats.width ?? '?'}×${stats.height ?? '?'} · 上限 ${(this.bitrateTarget() / 1e6).toFixed(1)} Mbps · ${stats.limitation === 'cpu' ? '编码性能受限' : stats.limitation === 'bandwidth' ? '网络带宽受限' : '浏览器自适应'}`,
+      qualityStatus: `目标 ${this.snapshot.quality} · 实际采集 ${source?.width ?? '?'}×${source?.height ?? '?'} · 编码发送 ${stats.width ?? '?'}×${stats.height ?? '?'} · 上限 ${(this.bitrateTarget() / 1e6).toFixed(1)} Mbps · ${stats.limitation === 'cpu' ? '编码性能受限' : stats.limitation === 'bandwidth' ? '网络带宽受限' : '浏览器自适应'}${stats.path ? ` · 链路 ${stats.path}` : ''}`,
     });
     const settings = this.stream?.getVideoTracks()[0]?.getSettings();
     this.sendTo(viewerId, {

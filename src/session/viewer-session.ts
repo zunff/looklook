@@ -464,7 +464,13 @@ export class ViewerSession {
           else if (state === 'connected') this.setStatus('已连接', 'ok');
           else if (state === 'disconnected') this.setStatus('连接不稳定', 'warn');
           else if (state === 'failed') {
+            // 弹幕正常、画面却一直不通，基本就是两端都在对称 NAT 后面、又连不上中继
             this.setStatus('连接失败', 'bad');
+            if (!this.snapshot.qualityInfo.includes('直连打不通')) {
+              this.patch({
+                qualityInfo: `${this.snapshot.qualityInfo}\n直连打不通。跨省 / 跨运营商的对称 NAT 需要 TURN 中继，确认服务器的 3478 与 49160-49200 端口对外放行。`,
+              });
+            }
             this.send({ type: 'renegotiate', channel: 'media' });
           }
         } else if (channel === 'voice') {
@@ -960,6 +966,7 @@ export class ViewerSession {
     if (stats.fps !== undefined) parts.push(`${Math.round(stats.fps)}fps`);
     if (stats.inBitrateBps !== undefined) parts.push(formatBitrate(stats.inBitrateBps));
     if (stats.lossPct !== undefined && stats.lossPct > 1) parts.push(`丢包 ${stats.lossPct.toFixed(1)}%`);
+    if (stats.path) parts.push(stats.path);
     this.patch({ statsText: parts.join(' · ') });
   }
 
