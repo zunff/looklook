@@ -5,6 +5,7 @@ import {
   MicOff,
   Minimize2,
   Pause,
+  PictureInPicture2,
   Play,
   SlidersHorizontal,
   Users,
@@ -23,6 +24,8 @@ import type { DanmakuHandle } from '@/components/danmaku-layer';
 import { MicMeter } from '@/components/mic-meter';
 import { StatusPill } from '@/components/status-pill';
 import { isDocPipSupported, openDocPip } from '@/client/docpip';
+import { isDanmakuPipSupported, openDanmakuPip } from '@/client/danmaku-pip';
+import type { DanmakuPipHandle } from '@/client/danmaku-pip';
 import { canControlElementVolume } from '@/client/media-capabilities';
 import { VolumeGain } from '@/client/volume-gain';
 import { useWebAudio } from '@/ui/use-web-audio';
@@ -53,6 +56,10 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
   const [pipHidden, setPipHidden] = React.useState(false);
   const [danmakuOn, setDanmakuOn] = React.useState(true);
   const [sendAsDanmaku, setSendAsDanmaku] = React.useState(true);
+  /** 弹幕浮窗：房主在别的窗口看片时，弹幕浮在上面 */
+  const danmakuPipRef = React.useRef<DanmakuPipHandle | null>(null);
+  const [danmakuPipOn, setDanmakuPipOn] = React.useState(false);
+  const danmakuPipSupported = React.useMemo(() => isDanmakuPipSupported(), []);
 
   const { idle, bump, setPinned } = useIdleTimer();
   // 房主端本来就是靠点按钮进来的，播放几乎不会被拦；这里只留空实现占位
@@ -73,12 +80,42 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
   const { routed: webAudio, ready: gainReady, unlock } = useWebAudio(gain);
 
   // 观众发来的弹幕走这里飘
+  // 弹幕统一从这里出去：画面上的那一层 + （可选）独立浮窗
+  const spawnDanmaku = React.useCallback(
+    (text: string) => {
+      danmakuRef.current?.spawn(text);
+      // 关掉「弹幕」开关时两边一起停，别出现画面里没有、浮窗里有的怪状态
+      if (danmakuOn) danmakuPipRef.current?.spawn(text);
+    },
+    [danmakuOn],
+  );
+
   React.useEffect(() => {
-    session.onDanmaku = (text) => danmakuRef.current?.spawn(text);
+    session.onDanmaku = spawnDanmaku;
     return () => {
       session.onDanmaku = null;
     };
-  }, [session]);
+  }, [session, spawnDanmaku]);
+
+  const toggleDanmakuPip = React.useCallback(async () => {
+    const current = danmakuPipRef.current;
+    if (current?.isOpen()) {
+      current.close();
+      danmakuPipRef.current = null;
+      setDanmakuPipOn(false);
+      return;
+    }
+    const handle = await openDanmakuPip('弹幕', () => {
+      danmakuPipRef.current = null;
+      setDanmakuPipOn(false);
+    });
+    if (!handle) {
+      toast('这个浏览器不支持弹幕浮窗，请用桌面版 Chrome / Edge');
+      return;
+    }
+    danmakuPipRef.current = handle;
+    setDanmakuPipOn(true);
+  }, []);
 
   // 聊天是否钉住：钉住就常开，不钉住点别处就缩回右边
   const [chatPinned, setChatPinned] = React.useState(() => {
@@ -305,7 +342,7 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
         onDanmakuChange={setDanmakuOn}
         sendAsDanmaku={sendAsDanmaku}
         onSendAsDanmakuChange={setSendAsDanmaku}
-        danmakuRef={danmakuRef}
+        onDanmaku={spawnDanmaku}
         idle={idle}
         pinned={chatPinned}
         onPinnedChange={setChatPinned}
@@ -333,6 +370,9 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
         }}
         danmakuOn={danmakuOn}
         onDanmakuChange={setDanmakuOn}
+        danmakuPipSupported={danmakuPipSupported}
+        danmakuPipOn={danmakuPipOn}
+        onToggleDanmakuPip={() => void toggleDanmakuPip()}
       />
 
       {showViewers ? (
@@ -374,7 +414,7 @@ function ChatDock({
   onDanmakuChange,
   sendAsDanmaku,
   onSendAsDanmakuChange,
-  danmakuRef,
+  onDanmaku,
   idle,
   pinned,
   onPinnedChange,
@@ -387,7 +427,7 @@ function ChatDock({
   onDanmakuChange: (next: boolean) => void;
   sendAsDanmaku: boolean;
   onSendAsDanmakuChange: (next: boolean) => void;
-  danmakuRef: React.RefObject<DanmakuHandle | null>;
+  onDanmaku: (text: string) => void;
   idle: boolean;
   pinned: boolean;
   onPinnedChange: (next: boolean) => void;
@@ -443,7 +483,7 @@ function ChatDock({
           onPinnedChange={onPinnedChange}
           onSend={(text, useDanmaku) => {
             const ok = session.sendChat(text, useDanmaku);
-            if (ok && useDanmaku && danmakuOn) danmakuRef.current?.spawn(text);
+            if (ok && useDanmaku && danmakuOn) onDanmaku(text);
             return ok;
           }}
         />
@@ -466,6 +506,9 @@ function PlayerBar({
   onShowSettings,
   danmakuOn,
   onDanmakuChange,
+  danmakuPipSupported,
+  danmakuPipOn,
+  onToggleDanmakuPip,
 }: {
   session: HostSession;
   state: HostSnapshot;
@@ -478,6 +521,9 @@ function PlayerBar({
   onShowSettings: () => void;
   danmakuOn: boolean;
   onDanmakuChange: (next: boolean) => void;
+  danmakuPipSupported: boolean;
+  danmakuPipOn: boolean;
+  onToggleDanmakuPip: () => void;
 }) {
   const [busy, setBusy] = React.useState(false);
 
@@ -574,6 +620,18 @@ function PlayerBar({
         <Switch checked={danmakuOn} onCheckedChange={onDanmakuChange} aria-label="显示弹幕" />
         <span>弹幕</span>
       </label>
+
+      {danmakuPipSupported ? (
+        <Button
+          variant={danmakuPipOn ? 'player-on' : 'player'}
+          size="player-icon"
+          onClick={onToggleDanmakuPip}
+          title="弹幕浮窗：浏览器挂后台 / 在看别的窗口时也能看到弹幕"
+          aria-pressed={danmakuPipOn}
+        >
+          <PictureInPicture2 />
+        </Button>
+      ) : null}
 
       <Button
         variant="player"
