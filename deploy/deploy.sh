@@ -22,7 +22,9 @@ set -euo pipefail
 REMOTE="${DEPLOY_HOST:-root@47.120.45.202}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/looklook}"
 SERVICE="looklook"
-DOMAIN="${DOMAIN:-xishangqianxi.xyz}"
+DOMAIN="${DOMAIN:-look.xishangqianxi.xyz}"
+# 换域名之后根域名留一条 301 跳转（旧链接还能用）；不想保留就设 ROOT_DOMAIN=
+ROOT_DOMAIN="${ROOT_DOMAIN-look-root-disabled}"
 NODE_MAJOR="${NODE_MAJOR:-22}"
 PNPM_VERSION="${PNPM_VERSION:-9.15.4}"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
@@ -163,6 +165,22 @@ else
   echo "  /etc/letsencrypt/live/${DOMAIN}/ 还没有证书，跳过 —— 先跑：DOMAIN=${DOMAIN} ./deploy/setup-domain.sh"
 fi
 rm -f "$NGINX_TMP"
+
+# 根域名 → 子域名 301（根域名的证书还在时才有意义）
+if [ "$ROOT_DOMAIN" = "look-root-disabled" ]; then
+  ROOT_DOMAIN="xishangqianxi.xyz"
+fi
+if [ -n "$ROOT_DOMAIN" ] && [ "$ROOT_DOMAIN" != "$DOMAIN" ] \
+   && rsh "test -f /etc/letsencrypt/live/${ROOT_DOMAIN}/fullchain.pem"; then
+  log "同步根域名跳转（${ROOT_DOMAIN} → ${DOMAIN}）"
+  REDIRECT_TMP="$(mktemp)"
+  sed -e "s|__DOMAIN__|${DOMAIN}|g" -e "s|__ROOT_DOMAIN__|${ROOT_DOMAIN}|g" \
+    "$HERE/deploy/nginx-root-redirect.conf" > "$REDIRECT_TMP"
+  rsync -az "$REDIRECT_TMP" "$REMOTE:/etc/nginx/conf.d/looklook-root-redirect.conf"
+  rsh "nginx -t && systemctl reload nginx" || die "根域名跳转配置有误"
+  rm -f "$REDIRECT_TMP"
+  ok "根域名会 301 到 ${DOMAIN}"
+fi
 
 # ---------------------------------------------------------------- 依赖
 

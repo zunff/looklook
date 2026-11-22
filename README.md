@@ -492,6 +492,12 @@ server 块给 Let's Encrypt 验证，签完证书渲染 `deploy/nginx-looklook.c
 
 4. **之后的部署带上域名**：`DOMAIN=look.example.com ./deploy/deploy.sh`。
    部署时也会按 `$DOMAIN` 重新渲染 nginx 配置；证书还没签时会自动跳过那一步。
+5. 换域名后根域名的 443 会没有 server 块（证书对不上），部署脚本会顺手装一条
+   301 跳转到新域名（`deploy/nginx-root-redirect.conf`）。不想要就 `ROOT_DOMAIN= DOMAIN=... ./deploy/deploy.sh`。
+
+> 注意：房间号 / hostKey 存在 **localStorage** 里，而 localStorage 是按域名隔离的 ——
+> 换域名之后房主端会当成新页面，需要**重新创建房间**（老房间在服务器上还在，
+> 但拿不到原来的 hostKey 就认领不了）。
 
 ### Tailscale
 
