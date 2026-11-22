@@ -118,6 +118,8 @@ const ROOM_ID_MIN = 3;
 const ROOM_ID_MAX = 32;
 const ROOM_NAME_MAX = 40;
 const PASSWORD_MIN = 4;
+/** 单条聊天/弹幕的最大长度，和前端 ChatStore 的 MAX_LENGTH 保持一致 */
+const CHAT_MAX_LENGTH = 300;
 const PASSWORD_MAX = 128;
 /** Creation is bounded; existing rooms are never removed to make space. */
 const MAX_ROOMS = 10_000;
@@ -1037,8 +1039,23 @@ async function authenticateSocket(ws: LiveSocket, req: IncomingMessage): Promise
       sendTo(target.socket, { ...msg, from });
       return;
     }
+    // 聊天在服务端再验一次长度和类型：客户端截断只是体验，别把它当信任边界
+    if (type === 'chat') {
+      const text = (msg as { text?: unknown }).text;
+      if (typeof text !== 'string' || text.trim().length === 0 || text.length > CHAT_MAX_LENGTH) return;
+    }
     // 聊天带上名字；其他信令不带，免得多余字段在转发链路上露出去
-    sendTo(room.host, { ...msg, from, ...(type === 'chat' ? { name: viewerName } : {}) });
+    const outbound = { ...msg, from, ...(type === 'chat' ? { name: viewerName } : {}) };
+    sendTo(room.host, outbound);
+
+    // 观众之间的聊天 / 弹幕也要互通：转发给同房间的其它观众。
+    // 不回给自己（本地已经 add 过一条 mine），否则自己会看到两遍。
+    if (type === 'chat') {
+      for (const [viewerId, viewer] of room.viewers) {
+        if (viewerId === from) continue;
+        sendTo(viewer.socket, outbound);
+      }
+    }
   });
 
   ws.on('close', () => {
