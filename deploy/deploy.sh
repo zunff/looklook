@@ -151,12 +151,18 @@ rsync -az "$HERE/package.json" "$HERE/pnpm-lock.yaml" "$REMOTE:${REMOTE_DIR}/"
 rsync -az "$HERE/deploy/looklook.service" "$REMOTE:/etc/systemd/system/${SERVICE}.service"
 ok "已同步"
 
-if [ "$BOOTSTRAP" = 1 ]; then
-  log "写入 nginx 配置"
-  rsync -az "$HERE/deploy/nginx-looklook.conf" "$REMOTE:/etc/nginx/conf.d/looklook.conf"
+# nginx 站点配置：按 $DOMAIN 渲染模板。证书还没签就先跳过（见 deploy/setup-domain.sh）
+log "同步 nginx 配置（域名 ${DOMAIN}）"
+NGINX_TMP="$(mktemp)"
+sed "s|__DOMAIN__|${DOMAIN}|g" "$HERE/deploy/nginx-looklook.conf" > "$NGINX_TMP"
+if rsh "test -f /etc/letsencrypt/live/${DOMAIN}/fullchain.pem"; then
+  rsync -az "$NGINX_TMP" "$REMOTE:/etc/nginx/conf.d/looklook.conf"
   rsh "nginx -t && systemctl reload nginx" || die "nginx 配置有误，检查 /etc/nginx/conf.d/"
   ok "nginx 已重载"
+else
+  echo "  /etc/letsencrypt/live/${DOMAIN}/ 还没有证书，跳过 —— 先跑：DOMAIN=${DOMAIN} ./deploy/setup-domain.sh"
 fi
+rm -f "$NGINX_TMP"
 
 # ---------------------------------------------------------------- 依赖
 

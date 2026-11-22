@@ -474,13 +474,24 @@ brew install cloudflared
 cloudflared tunnel --url http://localhost:8080
 ```
 
-### VPS + Caddy
+### 独立子域名（nginx + Let's Encrypt）
 
-```caddyfile
-look.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
+不占用根域名的话，给它单独开一个子域名（示例用 `look.example.com`）：
+
+1. **DNS**：加一条 **A 记录**，主机记录 = `look`，记录值 = **服务器公网 IP**（不是 CNAME 到根域名，直接 A 最省事），TTL 600。
+2. **安全组**：确认 80 和 443 对外放行（80 只在签证书时用得上）。
+3. **签证书 + 装 nginx 配置**：
+
+```bash
+DOMAIN=look.example.com ./deploy/setup-domain.sh
 ```
+
+脚本会先确认域名真的解析到这台机器（不然签出一张废证书），再写一个只监听 80 的临时
+server 块给 Let's Encrypt 验证，签完证书渲染 `deploy/nginx-looklook.conf`
+（WebSocket 反代 + 80 跳 443）并 reload。**幂等**，重复跑只是续期。
+
+4. **之后的部署带上域名**：`DOMAIN=look.example.com ./deploy/deploy.sh`。
+   部署时也会按 `$DOMAIN` 重新渲染 nginx 配置；证书还没签时会自动跳过那一步。
 
 ### Tailscale
 
@@ -514,10 +525,16 @@ systemctl enable --now coturn
    必须写 `external-ip=公网IP/私网IP`，否则 coturn 会对外发布一个连不到的地址。
 2. **必须放行安全组**。本机 `ufw` 关着也不代表能通 —— 云厂商的安全组是独立的一层：
 
-   | 端口 | 协议 | 用途 |
-   |---|---|---|
-   | 3478 | UDP + TCP | TURN 信令 |
-   | 49160-49200 | UDP | 中继端口段 |
+   | 端口 | 协议 | 用途 | 能不能不填 |
+   |---|---|---|---|
+   | 22 | TCP | SSH 部署 | 不能（建议只放行自己的 IP） |
+   | 80 | TCP | Let's Encrypt 验证 + 跳 https | 不能 |
+   | 443 | TCP | 网站 / WebSocket 信令 | 不能 |
+   | 3478 | UDP | TURN / STUN 信令 | 用自建 coturn 时必须 |
+   | 3478 | TCP | TURN over TCP（UDP 被墙时兜底） | 用自建 coturn 时必须 |
+   | 49160-49200 | UDP | TURN 中继端口段 | 用自建 coturn 时必须 |
+
+   8080 不用放行：服务只监听 `127.0.0.1:8080`，由 nginx 反代。
 
 验证：本机 `turnutils_uclient -u looklook -w 密码 -p 3478 127.0.0.1` 能跑通只说明
 认证没问题；**能否从外网连通必须单独验**（发一个 STUN Binding 到公网 IP:3478，
