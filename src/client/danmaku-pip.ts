@@ -31,16 +31,20 @@ export interface DanmakuPipHandle {
 
 const STYLE = `
   html, body { margin: 0; height: 100%; overflow: hidden; }
+  /* 窗口本身不支持透明（浏览器不给系统窗口做 alpha），
+     所以用接近纯黑的底色把存在感压到最低，别用灰底晃眼睛 */
   body {
-    background: radial-gradient(120% 100% at 50% 0%, #16161a 0%, #08080a 70%);
+    background: #050506;
     color: #f4f4f5;
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   }
   .hint {
-    position: absolute; left: 10px; bottom: 8px;
-    font-size: 11px; color: rgb(255 255 255 / 0.35);
+    position: absolute; left: 10px; bottom: 6px;
+    font-size: 10.5px; color: rgb(255 255 255 / 0.3);
     letter-spacing: .02em; pointer-events: none;
+    transition: opacity .8s ease; opacity: 1;
   }
+  .hint.gone { opacity: 0; }
   .layer { position: absolute; inset: 0; overflow: hidden; }
   .item {
     position: absolute; left: 100%; white-space: nowrap;
@@ -70,7 +74,8 @@ export async function openDanmakuPip(
 
   let win: Window;
   try {
-    win = await api.requestWindow({ width: 460, height: 200, disallowReturnToOpener: false });
+    // 默认做成一条窄带：不挡视频，需要时自己拉大
+    win = await api.requestWindow({ width: 480, height: 150, disallowReturnToOpener: false });
   } catch {
     return null;
   }
@@ -84,8 +89,15 @@ export async function openDanmakuPip(
   layer.className = 'layer';
   const hint = win.document.createElement('div');
   hint.className = 'hint';
-  hint.textContent = '弹幕 · 可拖到视频窗口上面';
+  hint.textContent = '可拖动 / 拉边框调整大小';
   win.document.body.append(layer, hint);
+  // 提示看几秒就淡掉，鼠标移上去再出来
+  const fadeHint = setTimeout(() => hint.classList.add('gone'), 4000);
+  win.document.body.addEventListener('pointerenter', () => {
+    window.clearTimeout(fadeHint);
+    hint.classList.remove('gone');
+  });
+  win.document.body.addEventListener('pointerleave', () => hint.classList.add('gone'));
 
   /** 每条弹幕占一条泳道，撑满就丢弃（完整内容仍在聊天记录里） */
   const laneUntil: number[] = [];
