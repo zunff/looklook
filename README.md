@@ -531,8 +531,27 @@ ICE_SERVERS=[{"urls":["stun:stun.l.google.com:19302"]},{"urls":["turn:1.2.3.4:34
 
 重启服务生效。TURN 中继会吃服务器带宽 —— 1080p 约 6 Mbps/个会话。
 
-不想自建的话，Cloudflare Calls 和 LiveKit Cloud 都有免费额度，把它们的 TURN
-凭据填进 `ICE_SERVERS` 即可。
+### 不想自建：用 Cloudflare Realtime TURN（不用开任何端口）
+
+自建 coturn 的麻烦在于**云厂商安全组**：3478/udp、3478/tcp、49160-49200/udp 少放行一条，
+TURN 就等于不存在 —— 表现正是「弹幕正常、画面永远黑」。托管服务可以完全跳过这一步：
+
+1. Cloudflare 控制台 → Realtime → TURN → 新建一个 key（拿到 Key ID 和 API Token）。
+2. 服务器 `.env` 里填：
+
+```env
+CF_TURN_KEY_ID=你的_key_id
+CF_TURN_API_TOKEN=你的_api_token
+```
+
+3. 重启服务。之后 `/api/ice` 会自动把 Cloudflare 的中继拼在 STUN 后面，
+   `/api/health` 的 `turn` 字段从 `static` 变成 `cloudflare`。
+
+实现上（`src/server/turn.ts`）：API Token 只留在服务器，浏览器拿到的是服务器
+现换的**短期凭证**（默认 6 小时，带缓存和提前续期，同一时刻只发一次请求）。
+拿不到新凭证时继续用旧的，绝不会因为 Cloudflare 抽风把 STUN 也一起丢了。
+
+> Cloudflare 免费额度/计费以它当期政策为准；这条路的流量会走 Cloudflare 的中继。
 
 ---
 

@@ -20,6 +20,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 
 import { isPlaybackCommand, isPlaybackState, isSignalMessage } from '../shared/protocol.js';
 import type { IceServerConfig, Role } from '../shared/protocol.js';
+import { resolveIceServers, turnMode } from './turn.js';
 
 // Wire-compatible with the multi-viewer protocol; no new shared exports required.
 const MAX_VIEWERS_PER_ROOM = 4;
@@ -106,6 +107,7 @@ function loadIceServers(): IceServerConfig[] {
 }
 
 const ICE_SERVERS = loadIceServers();
+
 
 // ---------------------------------------------------------------- 房间
 
@@ -681,12 +683,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (pathname === '/api/ice') {
-    sendJson(res, 200, { iceServers: ICE_SERVERS });
+    // 配了 Cloudflare TURN 时，这里会顺手换一组短期凭证（带缓存，不会每次都请求）
+    sendJson(res, 200, { iceServers: await resolveIceServers(ICE_SERVERS) });
     return;
   }
 
   if (pathname === '/api/health') {
-    sendJson(res, 200, { ok: true, rooms: rooms.size, uptime: Math.round(process.uptime()) });
+    sendJson(res, 200, {
+      ok: true,
+      rooms: rooms.size,
+      uptime: Math.round(process.uptime()),
+      // 中继来源一眼可见：none 就是「跨省连不上」的常见原因
+      turn: turnMode(ICE_SERVERS),
+    });
     return;
   }
 
