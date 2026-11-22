@@ -243,7 +243,6 @@ export function WatchApp() {
     .map((cam) => ({ ...cam, stream: session.remoteCameraStreamOf(cam.id) }))
     .filter((cam): cam is CameraSource => !!cam.stream);
   const selfSource = state.cameraEnabled ? session.localCameraStream : null;
-  const pipAvailable = remoteSources.length > 0 || !!selfSource;
 
   // ---- 手机手势：左半边上下滑调亮度，右半边调音量 ----
   const [brightness, setBrightness] = React.useState(1);
@@ -406,17 +405,6 @@ export function WatchApp() {
           idle && 'opacity-0',
         )}
       >
-        {pipAvailable && pipHidden ? (
-          <Button
-            variant="player"
-            size="player-icon"
-            className="pointer-events-auto"
-            onClick={() => setPipHidden(false)}
-            title="显示摄像头小窗"
-          >
-            <Video />
-          </Button>
-        ) : null}
         {state.voiceBlocked ? (
           <Button
             variant="player-warn"
@@ -503,16 +491,25 @@ export function WatchApp() {
                 min={0}
                 max={1}
                 step={0.05}
-                onValueChange={([value]) => session.setVolume(value ?? 0)}
+                onValueChange={([value]) => {
+                  // 每次拖都再试一下：iOS 上要手势才肯给音频会话，拖滑条本身就是手势
+                  unlock();
+                  session.setVolume(value ?? 0);
+                }}
               />
               <span className="w-9 shrink-0 whitespace-nowrap text-right font-mono text-[12px] text-muted">
                 {Math.round(state.volume * 100)}%
               </span>
             </div>
           ) : (
-            <span className="text-[12.5px] leading-relaxed text-muted-2">
-              这个浏览器不允许网页改音量，请用手机侧面的音量键。
-            </span>
+            <>
+              <span className="text-[12.5px] leading-relaxed text-muted-2">
+                这个浏览器不允许网页改音量，请用手机侧面的音量键。
+              </span>
+              <Button size="sm" variant="ghost" onClick={unlock} className="self-start">
+                点这里重试网页音量
+              </Button>
+            </>
           )}
           <div className="flex items-center gap-2.5 border-t border-border pt-3">
             <span className="w-[68px] shrink-0 whitespace-nowrap text-[12px] text-muted">我的麦克风</span>
@@ -537,8 +534,19 @@ export function WatchApp() {
           </label>
           <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-border pt-3 text-[12px] text-muted">
             <span className="whitespace-nowrap">对方说话时压低视频</span>
-            <Switch checked={duckOn} onCheckedChange={setDuckOn} aria-label="对方说话时压低视频" />
+            <Switch
+              checked={duckOn}
+              onCheckedChange={(next) => {
+                unlock();
+                setDuckOn(next);
+              }}
+              aria-label="对方说话时压低视频"
+            />
           </label>
+          {/* 调音量时就在眼前放一行状态：哪条路在用、图起没起来 */}
+          <p className="m-0 border-t border-border pt-2 font-mono text-[11px] leading-relaxed text-muted-2">
+            {gain.describe()}
+          </p>
         </div>
       ) : null}
 

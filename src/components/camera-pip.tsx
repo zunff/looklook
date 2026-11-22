@@ -1,4 +1,4 @@
-import { MonitorPlay, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, MonitorPlay, X } from 'lucide-react';
 import * as React from 'react';
 import { makeDraggable, makeResizable } from '@/client/draggable';
 import { cn } from '@/ui/lib/utils';
@@ -16,7 +16,9 @@ export interface CameraSource {
  * 规则（和聊天抽屉对齐）：
  *   - 同一时间只显示一路，多路可选时右上角有一排小标签切换；
  *   - 哪一路没了就自动换到还开着的那路，全没了整个消失（不留空框）；
- *   - 可以拖动、右下角缩放、点 × 隐藏——隐藏只影响自己这边，不会去关别人的摄像头。
+ *   - 可以拖动、右下角缩放、点 × 收起——收起后**在原来那一侧留一个贴边的小箭头**
+ *     （和微信一样），点箭头原地展开，不占顶部按钮的位置；
+ *   - 收起只影响自己这边，不会去关别人的摄像头。
  */
 export function CameraPip({
   self,
@@ -39,8 +41,11 @@ export function CameraPip({
   onPopOut?: (video: HTMLVideoElement) => void;
 }) {
   const videoRef = React.useRef<HTMLVideoElement>(null);
+  const rootRef = React.useRef<HTMLDivElement>(null);
   /** 想看的那一路；为空或者那一路没了就退回第一个能看的 */
   const [picked, setPicked] = React.useState<string | null>(null);
+  /** 收起后贴哪一边（按收起那一刻小窗的位置定） */
+  const [side, setSide] = React.useState<'left' | 'right'>('left');
 
   const sources = React.useMemo<CameraSource[]>(
     () => [...remotes, ...(self ? [{ id: 'self', label: '我', stream: self }] : [])],
@@ -71,6 +76,7 @@ export function CameraPip({
   // 用回调 ref 接线：小窗是条件渲染的，普通 effect 在挂载时拿到的还是 null
   const wire = React.useCallback(
     (node: HTMLDivElement | null) => {
+      rootRef.current = node;
       if (!node) return;
       makeDraggable(node);
       makeResizable(node, { storageKey });
@@ -78,7 +84,35 @@ export function CameraPip({
     [storageKey],
   );
 
-  if (hidden || !active) return null;
+  const hide = (): void => {
+    const node = rootRef.current;
+    if (node) {
+      const rect = node.getBoundingClientRect();
+      setSide(rect.left + rect.width / 2 < window.innerWidth / 2 ? 'left' : 'right');
+    }
+    onHiddenChange(true);
+  };
+
+  if (!active) return null;
+
+  // 收起状态：原来那一侧的贴边箭头，点一下就原地展开
+  if (hidden) {
+    const Icon = side === 'left' ? ChevronRight : ChevronLeft;
+    return (
+      <button
+        type="button"
+        onClick={() => onHiddenChange(false)}
+        title="展开摄像头小窗"
+        aria-label="展开摄像头小窗"
+        className={cn(
+          'fixed top-1/2 z-[6] flex h-16 w-5 -translate-y-1/2 items-center justify-center border border-white/12 bg-black/55 text-ink/80 backdrop-blur-md transition-colors hover:bg-black/75 hover:text-ink',
+          side === 'left' ? 'left-0 rounded-r-md border-l-0' : 'right-0 rounded-l-md border-r-0',
+        )}
+      >
+        <Icon className="size-4" />
+      </button>
+    );
+  }
 
   return (
     <div
@@ -134,9 +168,9 @@ export function CameraPip({
 
         <button
           type="button"
-          title="隐藏小窗（不会关掉别人的摄像头）"
-          aria-label="隐藏摄像头小窗"
-          onClick={() => onHiddenChange(true)}
+          title="收起小窗（在原位置留一个箭头，点一下展开）"
+          aria-label="收起摄像头小窗"
+          onClick={hide}
           className="grid size-6 place-items-center rounded-xs bg-black/60 text-ink/85 backdrop-blur-sm hover:bg-black/80"
         >
           <X className="size-3.5" />

@@ -29,11 +29,21 @@ import {
 
 const PAIRING_KEY = 'pairing';
 const STATE_KEY = 'lastState';
+/**
+ * 「上次配的是哪两个站点」——放在 local 里（session 一重启浏览器就没了），
+ * 这样第二天打开同样两个页面就能自动接上，不用每次重新配对。
+ * 只记 origin，不记 tabId（tabId 每次开新标签页都会变）。
+ */
+const REMEMBER_KEY = 'remembered';
 /** 两次主动读状态之间至少隔这么久，桥接脚本每 2 秒问一次也不会打爆源标签页 */
 const MIN_POLL_INTERVAL_MS = 1500;
 
 /** @type {{hostTabId:number,hostOrigin:string,sourceTabId:number|null,sourceOrigin:string|null,pairedAt:number}|null} */
 let pairing = null;
+/** @type {{hostOrigin:string,sourceOrigin:string,hostUrl?:string,sourceUrl?:string,at:number}|null} */
+let remembered = null;
+/** 自动恢复配对正在进行，避免 onUpdated 连续触发时打架 */
+let restoring = false;
 /** @type {{available:boolean,paused:boolean|null,reason:string,message?:string,at:number}} */
 let state = { available: false, paused: null, reason: 'unavailable', message: '扩展还没有绑定标签页', at: Date.now() };
 let ports = new Set();
@@ -56,9 +66,18 @@ async function ensureLoaded() {
         state = normalizePlaybackState(stored?.[STATE_KEY]) ?? state;
       } catch {
         pairing = null;
-      } finally {
-        loaded = true;
       }
+      try {
+        const local = await chrome.storage.local.get(REMEMBER_KEY);
+        const saved = local?.[REMEMBER_KEY];
+        remembered =
+          saved && typeof saved.hostOrigin === 'string' && typeof saved.sourceOrigin === 'string'
+            ? saved
+            : null;
+      } catch {
+        remembered = null;
+      }
+      loaded = true;
     })();
   }
   await loading;
@@ -78,6 +97,104 @@ async function persistState() {
     await chrome.storage.session.set({ [STATE_KEY]: state });
   } catch {
     /* 同上 */
+  }
+}
+
+/** 记下「上次配的是哪两个站点」（只记 origin，tabId 每次开新标签页都会变） */
+async function persistRemembered() {
+  if (!pairing || pairing.sourceOrigin === null) return;
+  remembered = {
+    hostOrigin: pairing.hostOrigin,
+    sourceOrigin: pairing.sourceOrigin,
+    at: Date.now(),
+  };
+  try {
+    await chrome.storage.local.set({ [REMEMBER_KEY]: remembered });
+  } catch {
+    /* 记不住不影响当下使用 */
+  }
+}
+
+/** 用户主动解除配对：把「记住」也一起清掉，下次不要再自动接上 */
+async function forgetRemembered() {
+  remembered = null;
+  try {
+    await chrome.storage.local.remove(REMEMBER_KEY);
+  } catch {
+    /* 清不掉也不影响当下 */
+  }
+}
+
+/** 网页地址去掉查询和哈希，剩下的用来认「是不是同一个页面」 */
+function pageKey(url) {
+  try {
+    const parsed = new URL(url);
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 自动恢复配对。
+ *
+ * Chrome 的 service worker 重启、浏览器关掉再开，`storage.session` 里的配对都会没
+ * ——以前每次都要重新去扩展弹窗里选两个标签页。现在把「哪两个站点」记在
+ * `storage.local`，只要同时开着一个 /host 页和上次那个源站点，
+ * 就按原来的规则自动重建配对（仍然会检查站点访问权限，没有权限就老老实实等用户配对）。
+ */
+async function tryRestore() {
+  await ensureLoaded();
+  if (restoring || pairing || !remembered) return;
+  restoring = true;
+  try {
+    const tabs = await chrome.tabs.query({});
+    const hostTab = tabs.find((tab) => {
+      if (typeof tab.id !== 'number' || !tab.url) return false;
+      const parsed = parseHostUrl(tab.url);
+      return parsed.ok && parsed.origin === remembered.hostOrigin;
+    });
+    const sourceTab = tabs.find((tab) => {
+      if (typeof tab.id !== 'number' || !tab.url) return false;
+      if (tab.id === hostTab?.id) return false;
+      const parsed = parseHttpUrl(tab.url);
+      return parsed.ok && parsed.origin === remembered.sourceOrigin;
+    });
+    if (!hostTab || !sourceTab) return;
+
+    const granted = await chrome.permissions.contains({
+      origins: [`${remembered.hostOrigin}/*`, `${remembered.sourceOrigin}/*`],
+    }).catch(() => false);
+    if (!granted) return;
+
+    const result = await pairTabs(hostTab.id, sourceTab.id);
+    if (result.ok) {
+      setState(
+        { available: false, paused: null, reason: 'pending', message: '已按上次的配置自动接上', at: Date.now() },
+        { force: true },
+      );
+      // 通知所有房主页：刷新一下就能拿到新状态（不用用户刷新整页）
+      void pushToHostPages();
+    }
+  } catch {
+    /* 自动恢复失败就算了，用户还可以手动配对 */
+  } finally {
+    restoring = false;
+  }
+}
+
+/** 让已经打开的 /host 页面重新握一次手（桥接脚本收到 hello 会立刻推状态） */
+async function pushToHostPages() {
+  if (!pairing) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: pairing.hostTabId },
+      func: () => window.dispatchEvent(new Event('looklook-bridge-resync')),
+    });
+  } catch {
+    /* 页面可能还没加载好，等它自己 hello 就行 */
   }
 }
 
@@ -483,6 +600,7 @@ async function pairTabs(hostTabId, sourceTabId) {
   limiter = createCommandLimiter({ minIntervalMs: 500, windowMs: 10_000, maxInWindow: 12 });
   lastPollAt = 0;
   await persistPairing();
+  await persistRemembered();
   setState({ available: false, paused: null, reason: 'pending', message: '正在读取源标签页…', at: Date.now() }, { force: true });
 
   try {
@@ -514,6 +632,10 @@ async function buildStatus() {
     },
     bridgeConnected: ports.size > 0,
     state,
+    // 弹窗在未配对时用它告诉用户「开好页面就会自动接上」
+    remembered: remembered
+      ? { hostOrigin: remembered.hostOrigin, sourceOrigin: remembered.sourceOrigin, at: remembered.at }
+      : null,
   };
 }
 
@@ -539,6 +661,8 @@ chrome.runtime.onConnect.addListener((port) => {
     }
     ports.add(port);
     port.onDisconnect.addListener(() => ports.delete(port));
+    // 浏览器重启 / 第二天再打开：能按上次的配置自动接上就别让用户再配一次
+    void tryRestore();
     port.onMessage.addListener((raw) => {
       const message = parseBridgeMessage(raw);
       if (!message) return;
@@ -609,6 +733,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
     }
     if (kind === 'unpair') {
       await unpair();
+      await forgetRemembered();
       sendResponse(await buildStatus());
       return;
     }
@@ -626,6 +751,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     if (!pairing) return;
     if (tabId === pairing.hostTabId) {
       await unpair('房主页已关闭，扩展已解除配对');
+      // 记住的站点还在：用户重新打开 /host 就自动接上
       return;
     }
     if (tabId === pairing.sourceTabId) {
@@ -711,3 +837,17 @@ chrome.permissions.onRemoved.addListener((removed) => {
     );
   })();
 });
+
+// ---------------------------------------------------------------- 自动恢复
+
+// 浏览器刚启动：等到有标签页了再试
+chrome.runtime.onStartup.addListener(() => {
+  void tryRestore();
+});
+// 标签页打开/切回来时也试一次（不需要额外的站点权限：只在已授权时才动手）
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status !== 'complete') return;
+  void tryRestore();
+});
+// service worker 被回收后重新拉起来时也会走一遍
+void ensureLoaded().then(() => tryRestore());

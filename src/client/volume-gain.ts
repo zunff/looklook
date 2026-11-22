@@ -39,6 +39,10 @@ export class VolumeGain {
   private failed = false;
   /** 上下文被挂起过：图里的节点可能已经哑了，恢复时要重建 */
   private stale = false;
+  /** 连续几次手势都没把上下文叫起来：下次干脆推倒重来（iOS 上重建往往就好了） */
+  private attempts = 0;
+  /** 这个上下文已经用静音音源"踢"过一脚了（有些 iOS 版本要这一下才肯出声） */
+  private kicked = false;
 
   /** true 表示这个平台需要走 Web Audio；false 表示元素音量本来就够用 */
   readonly needsWebAudio: boolean;
@@ -57,6 +61,9 @@ export class VolumeGain {
   async ensure(): Promise<boolean> {
     if (!this.needsWebAudio) return true;
     try {
+      // 连着两次都没起来：把旧上下文扔掉，在这一次手势里重建一个。
+      // iOS 上"创建时就被卡住"的上下文本就救不回来，重建比死等有效。
+      if (this.ctx && this.ctx.state !== 'running' && this.attempts >= 2) this.discardContext();
       if (!this.ctx) {
         const Ctor =
           window.AudioContext ??
@@ -66,8 +73,10 @@ export class VolumeGain {
           this.failed = true;
           return false;
         }
-        this.ctx = new Ctor();
-        this.ctx.onstatechange = () => {
+        const ctx = new Ctor();
+        this.ctx = ctx;
+        this.kicked = false;
+        ctx.onstatechange = () => {
           // 被系统挂起（切后台/来电）：恢复时得重建整张图
           if (this.ctx?.state !== 'running') this.stale = true;
         };
@@ -76,14 +85,50 @@ export class VolumeGain {
         const started = await this.waitRunning();
         // 起不来不判死刑：iOS 上经常要用户多点一下才肯给音频会话，
         // 上层下一次手势会再调一次，期间声音继续走媒体元素
-        if (!started) return false;
+        if (!started) {
+          this.attempts += 1;
+          return false;
+        }
       }
+      this.attempts = 0;
+      this.kick();
       // 上下文活了：把登记的流一次性接上（刚重建过就重接一遍）
       this.sync();
       return true;
     } catch {
       return false;
     }
+  }
+
+  /**
+   * 用一个 1 帧的静音音源"踢"一下。
+   * 部分 iOS 版本里上下文 state 是 running 但音频会话还没激活，
+   * 播一次静音 buffer 就真的通了（老 iOS 上的经典做法）。
+   */
+  private kick(): void {
+    const ctx = this.ctx;
+    if (!ctx || this.kicked) return;
+    this.kicked = true;
+    try {
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      source.start(0);
+    } catch {
+      /* 踢不动就算了，不影响正常路径 */
+    }
+  }
+
+  /** 丢掉当前上下文（它已经救不回来了） */
+  private discardContext(): void {
+    for (const item of this.mixed.values()) this.unmix(item);
+    this.mixed.clear();
+    const ctx = this.ctx;
+    this.ctx = null;
+    this.stale = false;
+    this.kicked = false;
+    if (ctx) void ctx.close().catch(() => {});
   }
 
   /**

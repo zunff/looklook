@@ -117,7 +117,10 @@ function renderStatus() {
   if (!status.pairing) {
     setDot('warn');
     els.statusTitle.textContent = '未配对';
-    els.statusDetail.textContent = '选择房主页和源标签页后点「配对并授权」。';
+    // 记过配置的话，开好这两个页面就会自动接上，不用每次重新点配对
+    els.statusDetail.textContent = status.remembered
+      ? `上次配的是 ${status.remembered.hostOrigin} ↔ ${status.remembered.sourceOrigin}；同时打开这两个页面会自动接上，不想自动就重新配对或清除记忆。`
+      : '选择房主页和源标签页后点「配对并授权」。';
     return;
   }
 

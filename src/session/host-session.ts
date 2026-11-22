@@ -30,6 +30,11 @@ interface RemoteCamera {
   stream: MediaStream;
   /** 有没有真的收到画面 */
   live: boolean;
+  /**
+   * 对方明确说的「摄像头开着没有」。关摄像头只是改发黑帧、轨道不会 mute，
+   * 所以以这条消息为准，别被后面的 unmute 翻回来。
+   */
+  desired: boolean | null;
   /** 最近一次变「开」的时间，多观众时用来决定先给谁 */
   since: number;
   unwatch: () => void;
@@ -169,6 +174,8 @@ export class HostSession {
   cameraStream: MediaStream | null = null;
   /** 观众摄像头：viewerId → 流（只放真的收到画面的） */
   private cameras = new Map<string, RemoteCamera>();
+  /** 观众说过的摄像头开关状态（消息可能比轨道先到） */
+  private cameraHints = new Map<string, boolean>();
   /** 观众语音：viewerId → 流（可能同时有好几个人在说） */
   private voices = new Map<string, MediaStream>();
   /** 上一次通知出去的语音流，用来发现「人没变但流换了」 */
@@ -832,8 +839,18 @@ export class HostSession {
     }
 
     const track = stream.getVideoTracks()[0];
-    const entry: RemoteCamera = { stream, live: false, since: Date.now(), unwatch: () => {} };
+    // 消息常常比轨道先到，所以记下来
+    const desired = this.cameraHints.get(viewerId) ?? null;
+    const entry: RemoteCamera = {
+      stream,
+      live: desired === true,
+      desired,
+      since: Date.now(),
+      unwatch: () => {},
+    };
     const setLive = (live: boolean): void => {
+      // 对方说过「关了」就不要再被「有帧到达」翻回来（关着也照样发黑帧）
+      if (entry.desired === false) return;
       if (entry.live === live) return;
       entry.live = live;
       if (live) entry.since = Date.now();
@@ -1089,8 +1106,10 @@ export class HostSession {
         break;
 
       case 'camera-state': {
+        if (msg.from) this.cameraHints.set(msg.from, msg.on);
         const entry = msg.from ? this.cameras.get(msg.from) : undefined;
         if (!entry) break;
+        entry.desired = msg.on;
         if (msg.on) {
           if (!entry.live) {
             entry.live = true;

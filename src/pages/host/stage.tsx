@@ -1,5 +1,4 @@
 import {
-  Eye,
   Maximize2,
   MessageCircle,
   Mic,
@@ -204,7 +203,6 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
     .map((cam) => ({ ...cam, stream: session.remoteCameraStreamOf(cam.id) }))
     .filter((cam): cam is CameraSource => !!cam.stream);
   const selfSource = state.cameraEnabled ? session.cameraStream : null;
-  const pipAvailable = remoteSources.length > 0 || !!selfSource;
 
   return (
     <section
@@ -333,8 +331,6 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
           setShowViewers(false);
           bump();
         }}
-        showPipButton={pipAvailable && pipHidden}
-        onShowPip={() => setPipHidden(false)}
         danmakuOn={danmakuOn}
         onDanmakuChange={setDanmakuOn}
       />
@@ -348,6 +344,8 @@ export function HostStage({ session, state, chatOpen, onChatOpen }: StageProps) 
           session={session}
           state={state}
           volumeControllable={volumeControllable || gainReady}
+          audioReport={gain.describe()}
+          onUnlock={unlock}
           onClose={() => setShowSettings(false)}
         />
       ) : null}
@@ -466,8 +464,6 @@ function PlayerBar({
   onToggleImmersive,
   onShowViewers,
   onShowSettings,
-  showPipButton,
-  onShowPip,
   danmakuOn,
   onDanmakuChange,
 }: {
@@ -480,8 +476,6 @@ function PlayerBar({
   onToggleImmersive: () => void;
   onShowViewers: () => void;
   onShowSettings: () => void;
-  showPipButton: boolean;
-  onShowPip: () => void;
   danmakuOn: boolean;
   onDanmakuChange: (next: boolean) => void;
 }) {
@@ -567,12 +561,6 @@ function PlayerBar({
       >
         {state.cameraOpen && state.cameraEnabled ? <Video /> : <VideoOff />}
       </Button>
-
-      {showPipButton ? (
-        <Button variant="player" size="player-icon" onClick={onShowPip} title="显示摄像头小窗">
-          <Eye />
-        </Button>
-      ) : null}
 
       <span className="flex-1" />
 
@@ -698,12 +686,18 @@ function SettingsPanel({
   session,
   state,
   volumeControllable,
+  audioReport,
+  onUnlock,
   onClose,
 }: {
   session: HostSession;
   state: HostSnapshot;
   /** 对方语音这条链路到底能不能调（iOS 要看增益图有没有起来） */
   volumeControllable: boolean;
+  /** 音频图状态（诊断用，直接显示在面板底下） */
+  audioReport: string;
+  /** 再试一次把增益图拉起来（拖滑条 / 点按钮时调用） */
+  onUnlock: () => void;
   onClose: () => void;
 }) {
   return (
@@ -769,8 +763,11 @@ function SettingsPanel({
           min={0}
           max={1}
           step={0.05}
-          disabled={!volumeControllable}
-          onValueChange={([value]) => session.setVolume(value ?? 0)}
+          onValueChange={([value]) => {
+            // 拖滑条本身就是用户手势：顺手再试一次把增益图拉起来
+            onUnlock();
+            session.setVolume(value ?? 0);
+          }}
         />
       </div>
 
@@ -814,6 +811,7 @@ function SettingsPanel({
       <div className="mt-2 space-y-0.5 font-mono text-[11.5px] leading-relaxed text-muted-2">
         <p className="m-0">{session.micReport()}</p>
         <p className="m-0">{session.voiceReport()}</p>
+        <p className="m-0">{audioReport}</p>
       </div>
     </div>
   );

@@ -50,6 +50,14 @@ interface RemoteCamera {
   stream: MediaStream;
   /** 有没有真的收到画面 */
   live: boolean;
+  /**
+   * 对端明确说的「摄像头开着没有」。
+   *
+   * 关摄像头时轨道不会 mute，只是改发黑帧 —— 于是 `unmute` 事件照样会来，
+   * 光看它就会在角落摆一块纯黑的框。所以以这条消息为准：
+   * 一旦说了「关」，后面再来多少帧都不算数。
+   */
+  desired: boolean | null;
   unwatch: () => void;
 }
 
@@ -165,6 +173,8 @@ export class ViewerSession {
   private viewerId: string | null = null;
   /** 远端摄像头：'host' 或别的观众的 viewerId —— 只放真的收到画面的 */
   private cameras = new Map<string, RemoteCamera>();
+  /** 对方说过的摄像头开关状态（消息可能比轨道先到） */
+  private cameraHints = new Map<string, boolean>();
   /** 观众 ↔ 观众 的摄像头直连（房主那条走 cameraLink） */
   private peerCameraLinks = new Map<string, PeerLink>();
   localCameraStream: MediaStream | null = null;
@@ -618,12 +628,17 @@ export class ViewerSession {
     }
 
     const track = stream.getVideoTracks()[0];
+    // 消息常常比轨道先到（对方先发 camera-state，再挂上流），所以记下来
+    const desired = this.cameraHints.get(id) ?? null;
     const entry: RemoteCamera = {
       stream,
-      live: false,
+      live: desired === true,
+      desired,
       unwatch: () => {},
     };
     const setLive = (live: boolean): void => {
+      // 对方说了「摄像头关了」就别再被「有帧到达」翻回来（关着也照样发黑帧）
+      if (entry.desired === false) return;
       if (entry.live === live) return;
       entry.live = live;
       this.syncCameras();
@@ -645,10 +660,13 @@ export class ViewerSession {
     this.syncCameras();
   }
 
-  /** 对方发来 camera-state：只有在真的有关联的流时才更新，避免凭空冒出小窗 */
+  /** 对方发来 camera-state：即使轨道还没到也先记着，等轨道来了再按这个判定 */
   private markCameraState(id: string, on: boolean): void {
+    this.cameraHints.set(id, on);
     const entry = this.cameras.get(id);
-    if (!entry || entry.live === on) return;
+    if (!entry) return;
+    entry.desired = on;
+    if (entry.live === on) return;
     // 关摄像头时远端轨道不会变成 muted（只是发黑帧），只能靠这条消息收窗
     entry.live = on;
     this.syncCameras();
