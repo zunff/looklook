@@ -41,6 +41,13 @@ export class SpeechDuck {
     return this.levels.some((level) => level.available);
   }
 
+  /** 远端语音当前的最大电平（0–1，诊断用） */
+  level(): number {
+    let value = 0;
+    for (const level of this.levels) value = Math.max(value, level.sample());
+    return value;
+  }
+
   /** 挂上所有远端语音流；空数组就拆掉 */
   attach(streams: Array<MediaStream | null | undefined>): void {
     this.detach();

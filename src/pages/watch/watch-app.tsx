@@ -654,7 +654,9 @@ export function WatchApp() {
           {/* 三行诊断：流收到没有 / 轨道活没活 / 音频图跑没跑，一眼看出卡在哪一段 */}
           <div className="mt-2 space-y-0.5 font-mono text-[11.5px] leading-relaxed text-muted-2">
             <p className="m-0">{session.mediaReport()}</p>
-            <p className="m-0">{session.voiceReport()}</p>
+            <p className="m-0">
+              {session.voiceReport()} · 电平 {Math.round(duck.level() * 100)}%
+            </p>
             <p className="m-0">{gain.describe()}</p>
           </div>
           <p className="m-0 mt-2 text-[12px] text-muted-2">

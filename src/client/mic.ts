@@ -47,6 +47,11 @@ export class Mic {
   private chainRunning = false;
   /** 处理链状态变了（挂起/恢复）时通知会话重新挂轨 */
   onOutboundChange: (() => void) | null = null;
+  /** 发出去那条轨道自己的电平：用来发现「本地有声音、对面却收不到」 */
+  private outboundLevel: AudioLevel | null = null;
+  private silenceTimer: number | null = null;
+  /** 连续几次「原始有声音、发出去是静音」就判定处理链坏了 */
+  private silentTicks = 0;
 
   constructor() {
     try {
@@ -161,6 +166,10 @@ export class Mic {
       this.ctx = ctx;
       this.processed = processed;
       this.chainRunning = true;
+      // 量一下「真正发出去的那条轨道」，链子哑了要能自己发现
+      this.outboundLevel?.dispose();
+      this.outboundLevel = new AudioLevel(new MediaStream([processed]), ctx);
+      this.watchOutbound();
       ctx.onstatechange = () => {
         if (this.ctx !== ctx) return;
         const running = ctx.state === 'running';
@@ -179,6 +188,9 @@ export class Mic {
   }
 
   private teardownGain(): void {
+    this.stopWatchOutbound();
+    this.outboundLevel?.dispose();
+    this.outboundLevel = null;
     this.dspNode?.close();
     this.dspNode = null;
     this.chainRunning = false;
@@ -221,8 +233,13 @@ export class Mic {
     this.level?.dispose();
     this.level = null;
 
-    // 在开麦这次点击里建增益图（iOS 只认手势）；电平表在里头一起重建
-    await this.applyGain(stream);
+    // 在开麦这次点击里建增益图（iOS 只认手势）；电平表在里头一起重建。
+    // 加个超时兜底：万一 resume() 的 promise 永远不落地，也不能把「开麦」卡死
+    // —— 大不了这条链不用，直接用原始轨道发出去。
+    await Promise.race([
+      this.applyGain(stream),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
+    ]);
 
     track.addEventListener('ended', () => {
       this.track = null;
@@ -242,8 +259,50 @@ export class Mic {
     return this.level?.sample() ?? 0;
   }
 
+  /** 真正发出去的那条轨道现在的电平（没有处理链时就是原始电平） */
+  sampleOutboundLevel(): number {
+    if (!this.chainRunning) return this.sampleLevel();
+    return this.outboundLevel?.sample() ?? 0;
+  }
+
   /**
-   * 一行诊断：对面到底收到的是哪条轨道。
+   * 处理链的「哑巴」检测。
+   *
+   * 本地电平表读的是**原始轨道**，所以「麦克风有跳动、对面却没声音」这个现象
+   * 靠它永远发现不了：处理链出来的那条轨道可能是静音的（上下文没真的跑、
+   * 被系统打断、或者处理节点出问题）。这里直接量一下发出去的轨道，
+   * 原始明显有声音、发出去却一直是 0，就判定链子坏了，退回原始轨道。
+   */
+  private watchOutbound(): void {
+    this.stopWatchOutbound();
+    this.silentTicks = 0;
+    this.silenceTimer = window.setInterval(() => {
+      if (!this.chainRunning) return;
+      const raw = this.sampleLevel();
+      const out = this.outboundLevel?.sample() ?? 0;
+      // 原始有明显人声、发出去却几乎为零 —— 连续 3 次（约 1.5 秒）才动手
+      if (raw > 0.08 && out < 0.01) this.silentTicks += 1;
+      else this.silentTicks = 0;
+      if (this.silentTicks < 3) return;
+      this.silentTicks = 0;
+      const stream = this.stream;
+      // 处理链是哑的：拆掉它，直接用原始轨道（至少对面能听见）
+      this.teardownGain();
+      if (stream) {
+        this.level?.dispose();
+        this.level = new AudioLevel(stream, null);
+      }
+      this.onOutboundChange?.();
+    }, 500);
+  }
+
+  private stopWatchOutbound(): void {
+    if (this.silenceTimer !== null) window.clearInterval(this.silenceTimer);
+    this.silenceTimer = null;
+  }
+
+  /**
+   * 一行诊断：对面到底收到的是哪条轨道、这条轨道有没有在出声。
    * 「麦克风有跳动但对面没声音」这种问题，光看本地电平是查不出来的 ——
    * 电平表读的是原始轨道，发出去的却可能是处理链那条。
    */
@@ -251,7 +310,9 @@ export class Mic {
     if (!this.isOpen) return '麦克风：未开';
     const chain = this.chainRunning ? '处理后' : '原始';
     const ctx = this.ctx ? this.ctx.state : '没建上下文';
-    return `麦克风：${this.muted ? '已静音' : '开麦'} · 发${chain}轨道 · 处理链 ${ctx}`;
+    const raw = Math.round(this.sampleLevel() * 100);
+    const out = Math.round(this.sampleOutboundLevel() * 100);
+    return `麦克风：${this.muted ? '已静音' : '开麦'} · 发${chain}轨道 · 处理链 ${ctx} · 原始 ${raw}% / 发送 ${out}%`;
   }
 
   close(): void {
